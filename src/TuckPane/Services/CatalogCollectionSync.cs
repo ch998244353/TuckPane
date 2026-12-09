@@ -7,11 +7,25 @@ internal static class CatalogCollectionSync
 {
     internal static void Apply(ObservableCollection<WidgetItem> items, IReadOnlyList<WidgetItem> desired)
     {
+        bool checkedMissingItems = false;
         for (int slot = 0; slot < desired.Count; slot++)
         {
             WidgetItem next = desired[slot];
-            if (slot < items.Count &&
-                items[slot].RelativeName.Equals(next.RelativeName, StringComparison.OrdinalIgnoreCase))
+            bool matches = slot < items.Count &&
+                items[slot].RelativeName.Equals(next.RelativeName, StringComparison.OrdinalIgnoreCase);
+            if (!matches && !checkedMissingItems && slot < items.Count)
+            {
+                checkedMissingItems = true;
+                var retainedNames = new HashSet<string>(desired.Count - slot, StringComparer.OrdinalIgnoreCase);
+                for (int index = slot; index < desired.Count; index++)
+                    retainedNames.Add(desired[index].RelativeName);
+                for (int index = items.Count - 1; index >= slot; index--)
+                    if (!retainedNames.Contains(items[index].RelativeName)) items.RemoveAt(index);
+
+                matches = slot < items.Count &&
+                    items[slot].RelativeName.Equals(next.RelativeName, StringComparison.OrdinalIgnoreCase);
+            }
+            if (matches)
             {
                 if (!items[slot].HasSameValue(next)) items[slot] = next;
                 continue;

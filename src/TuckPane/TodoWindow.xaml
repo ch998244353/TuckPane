@@ -238,6 +238,7 @@
                                         VerticalAlignment="Center"
                                         Stretch="Uniform">
                                         <CheckBox
+                                            AutomationProperties.Name="{Binding Text}"
                                             Width="20"
                                             Height="20"
                                             Padding="0"

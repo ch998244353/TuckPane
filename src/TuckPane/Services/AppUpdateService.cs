@@ -14,6 +14,7 @@ internal sealed class AppUpdateService : IDisposable
     private CancellationTokenSource? _operation;
     private UpdateCheckCache? _cache;
     private bool _busy;
+    private bool _disposed;
     public event Action? Changed;
     public string CurrentVersion { get; } = typeof(AppUpdateService).Assembly.GetName().Version!.ToString(3);
     public UpdateRelease? Available { get; private set; }
@@ -57,7 +58,7 @@ internal sealed class AppUpdateService : IDisposable
 
     public async Task CheckAsync(bool manual)
     {
-        if (_busy || (!manual && !ReleaseRules.AutoCheckDue(_cache?.LastAttemptUtc, DateTimeOffset.UtcNow))) return;
+        if (_disposed || _busy || (!manual && !ReleaseRules.AutoCheckDue(_cache?.LastAttemptUtc, DateTimeOffset.UtcNow))) return;
         _busy = true;
         StatusKey = "UpdateChecking";
         Error = null;
@@ -66,12 +67,15 @@ internal sealed class AppUpdateService : IDisposable
         timeout.CancelAfter(TimeSpan.FromSeconds(25));
         try
         {
-            _cache = new(DateTimeOffset.UtcNow, _cache?.ReleaseJson);
-            UpdateFiles.WriteJson(Path.Combine(_root, "check.json"), _cache);
+            string checkPath = Path.Combine(_root, "check.json");
+            UpdateCheckCache attemptCache = new(DateTimeOffset.UtcNow, _cache?.ReleaseJson);
+            _cache = attemptCache;
+            await Task.Run(() => UpdateFiles.WriteJson(checkPath, attemptCache), timeout.Token);
             string json = await new ReleaseClient(_http).GetLatestJsonAsync(timeout.Token);
             Available = ReleaseRules.Parse(json, CurrentVersion, _installed);
-            _cache = _cache with { ReleaseJson = json };
-            UpdateFiles.WriteJson(Path.Combine(_root, "check.json"), _cache);
+            UpdateCheckCache updatedCache = attemptCache with { ReleaseJson = json };
+            _cache = updatedCache;
+            await Task.Run(() => UpdateFiles.WriteJson(checkPath, updatedCache), timeout.Token);
             StatusKey = Available is null ? "UpdateLatest" : "UpdateAvailable";
         }
         catch (Exception ex)
@@ -84,7 +88,7 @@ internal sealed class AppUpdateService : IDisposable
 
     public async Task DownloadAndInstallAsync(Func<Func<Task>, Task<bool>> exitWithHandoff, Func<string[]> protectedPaths)
     {
-        if (_busy || Available is not { } release) return;
+        if (_disposed || _busy || Available is not { } release) return;
         _busy = true;
         Downloading = true;
         Progress = 0;
@@ -104,17 +108,26 @@ internal sealed class AppUpdateService : IDisposable
             Changed?.Invoke();
             bool exited = await exitWithHandoff(async () =>
             {
-                BackupPath = UpdateFiles.BackupConfiguration(AppPaths.StatePath, Path.Combine(_root, "config-backups"), CurrentVersion);
+                string[] protectedEntries = protectedPaths();
                 string helper = Path.Combine(session, "TuckPane.Updater.exe");
-                File.Copy(Path.Combine(AppContext.BaseDirectory, "TuckPane.Updater.exe"), helper);
-                using Process parent = Process.GetCurrentProcess();
-                var request = new UpdateRequest(parent.Id, parent.StartTime.ToUniversalTime().Ticks,
-                    Path.GetFullPath(AppContext.BaseDirectory), package, UpdateFiles.Hash(package), release.Version,
-                    _installed, Path.Combine(_root, "result.json"), protectedPaths(), AppPaths.IsTestMode ? Environment.GetEnvironmentVariable("TUCKPANE_TEST_ROOT") : null);
-                UpdateFiles.WriteJson(Path.Combine(session, "request.json"), request);
-                UpdateFiles.WriteJson(request.ResultPath, new UpdateResult("preparing", release.Version, AppStrings.Get("UpdatePreparing"), BackupPath));
+                string requestPath = Path.Combine(session, "request.json");
+                string resultPath = Path.Combine(_root, "result.json");
+                string preparingMessage = AppStrings.Get("UpdatePreparing");
+                (string backupPath, UpdateRequest request) = await Task.Run(() =>
+                {
+                    string backup = UpdateFiles.BackupConfiguration(AppPaths.StatePath, Path.Combine(_root, "config-backups"), CurrentVersion);
+                    File.Copy(Path.Combine(AppContext.BaseDirectory, "TuckPane.Updater.exe"), helper);
+                    using Process parent = Process.GetCurrentProcess();
+                    var req = new UpdateRequest(parent.Id, parent.StartTime.ToUniversalTime().Ticks,
+                        Path.GetFullPath(AppContext.BaseDirectory), package, UpdateFiles.Hash(package), release.Version,
+                        _installed, resultPath, protectedEntries, AppPaths.IsTestMode ? Environment.GetEnvironmentVariable("TUCKPANE_TEST_ROOT") : null);
+                    UpdateFiles.WriteJson(requestPath, req);
+                    UpdateFiles.WriteJson(req.ResultPath, new UpdateResult("preparing", release.Version, preparingMessage, backup));
+                    return (backup, req);
+                });
+                BackupPath = backupPath;
                 var start = new ProcessStartInfo(helper) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = session };
-                start.ArgumentList.Add(Path.Combine(session, "request.json"));
+                start.ArgumentList.Add(requestPath);
                 using Process process = Process.Start(start) ?? throw new IOException("Updater did not start.");
                 using var readyTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
                 try
@@ -153,5 +166,12 @@ internal sealed class AppUpdateService : IDisposable
     }
 
     public void CancelDownload() { if (Downloading) _operation?.Cancel(); }
-    public void Dispose() { _lifetime.Cancel(); _http.Dispose(); }
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { _lifetime.Cancel(); } catch { }
+        _lifetime.Dispose();
+        _http.Dispose();
+    }
 }

@@ -1,9 +1,9 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = '4.2.16',
+    [string]$Version = '4.3.7',
     [ValidatePattern('^[a-zA-Z0-9.-]+$')]
-    [string]$OutputName = 'v4.2.16'
+    [string]$OutputName = 'v4.3.7'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -131,11 +131,13 @@ if ($privateArtifacts.Count -gt 0) {
 }
 
 $programFiles = [ordered]@{}
+$publishPrefix = [IO.Path]::GetFullPath($publishRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
 Get-ChildItem -LiteralPath $publishRoot -File -Recurse | Sort-Object FullName | ForEach-Object {
-    $relative = [IO.Path]::GetRelativePath($publishRoot, $_.FullName).Replace('\', '/')
+    $relative = $_.FullName.Substring($publishPrefix.Length).Replace('\', '/')
     $programFiles[$relative] = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 }
-@{ Version = $Version; Files = $programFiles } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $publishRoot 'update-files.json') -Encoding utf8
+$updateFilesJson = @{ Version = $Version; Files = $programFiles } | ConvertTo-Json -Depth 4
+[IO.File]::WriteAllText((Join-Path $publishRoot 'update-files.json'), $updateFilesJson, [Text.UTF8Encoding]::new($false))
 
 & (Join-Path $PSScriptRoot 'check-portable-launcher.ps1') -PublishDirectory $publishRoot
 

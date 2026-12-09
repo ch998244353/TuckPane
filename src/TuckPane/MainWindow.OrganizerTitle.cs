@@ -38,7 +38,7 @@ public sealed partial class MainWindow
         ExpandedNameEditor.Text = _definition.Name;
         ExpandedNameEditor.FontSize = ExpandedNameText.FontSize;
         ExpandedNameEditor.Foreground = ExpandedNameText.Foreground;
-        ExpandedNameText.Visibility = Visibility.Collapsed;
+        SetExpandedNameVisibility(Visibility.Collapsed);
         ExpandedNameEditor.Visibility = Visibility.Visible;
         ExpandedNameEditor.Focus(FocusState.Programmatic);
         ExpandedNameEditor.SelectAll();

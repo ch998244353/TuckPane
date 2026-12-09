@@ -45,7 +45,7 @@ public sealed partial class AppHost
         finally
         {
             if (_expansionModes.TryGetValue(id, out var active) && ReferenceEquals(active, coordinator) &&
-                State.Organizers.Any(item => item.Id == id)) Console.RefreshExpansionModeSelection(id);
+                State.Organizers.Any(item => item.Id == id)) Console?.RefreshExpansionModeSelection(id);
         }
         return null;
     }

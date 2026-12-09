@@ -39,7 +39,7 @@ public sealed partial class AppHost
                 {
                     if (_feedbackDisposed || _exitPreparation.IsActive) return;
                     IntPtr dialogOwner = owner != IntPtr.Zero && NativeMethods.IsWindow(owner)
-                        ? owner : Console?.Hwnd ?? IntPtr.Zero;
+                        ? owner : Console?.Hwnd ?? ResidentOwnerHwnd;
                     DisplayInfo display = DisplayPlacementService.GetDisplay(monitorDevice);
                     await OwnedDialogWindow.ShowMessageAsync(dialogOwner, display, this,
                         title, message, AppStrings.Get("OrganizerCreationAcknowledge"));

@@ -57,19 +57,19 @@ public sealed partial class MainWindow : Window
     private long _ignoredPortableSaveEvents;
     private int _catalogScanActive;
     private readonly System.Collections.Concurrent.ConcurrentQueue<(FileSystemWatcher Watcher, string OldName, string NewName)> _catalogRenames = new();
-    private readonly IconCacheService _iconCache = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _watcherChangedNames = new(StringComparer.OrdinalIgnoreCase);
+    private int _watcherFullIconRefresh;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _longPressTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _externalHoverTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _desktopRepairTimer;
-    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _stationPointerTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _watcherDebounceTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _watcherCooldownTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _interactionSaveTimer;
-    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _canvasResizeInputTimer;
     private readonly Windows.UI.ViewManagement.UISettings _uiSettings = new();
     private readonly Windows.UI.ViewManagement.AccessibilitySettings _accessibilitySettings = new();
     private readonly SystemAppearanceWatcher _systemAppearance;
-    private bool _glassHighContrast;
-    private Windows.UI.Color _glassContrastText;
+    private bool? _lastPreviewEdgeGlow;
+    private readonly SolidColorBrush _organizerTextBrush = new(Microsoft.UI.Colors.White);
     private readonly LongPressGesture _longPressGesture = new(LongPressMoveLimitDip);
     private readonly OrganizerRowLayout _rowLayout = new();
     private readonly SolidColorBrush _transparentItemBrush = new(Colors.Transparent);
@@ -80,21 +80,20 @@ public sealed partial class MainWindow : Window
     private readonly SolidColorBrush _collapsePressedBrush = new(Colors.Transparent);
     private readonly SolidColorBrush _folderFallbackBrush = new(ColorHelper.FromArgb(255, 106, 210, 255));
     private readonly SolidColorBrush _fileFallbackBrush = new(ColorHelper.FromArgb(255, 236, 239, 245));
-    private readonly BitmapImage _noteIcon = new(new Uri("ms-appx:///Assets/Note.png"))
-    {
-        DecodePixelWidth = 128
-    };
-    private readonly BitmapImage _todoIcon = new(new Uri("ms-appx:///Assets/Todo.png"))
-    {
-        DecodePixelWidth = 128
-    };
-    private readonly BitmapImage _organizerIcon = new(new Uri("ms-appx:///Assets/TuckPane.png"))
-    {
-        DecodePixelWidth = 128
-    };
     private readonly NativeMethods.SubclassProc _gestureWindowProc;
     private readonly NativeMethods.WindowProc _canvasResizeWindowProc;
     private readonly ThemeBackdrop _compactBackdrop = new(ThemeTarget.Organizer, "compact", useRoundedMask: true);
+    private bool _compactBackdropAttached;
+    private bool _surfaceClipsQueued;
+    private bool _positionedRepairInFlight;
+    private XamlRoot? _subscribedXamlRoot;
+    private readonly PointerEventHandler _expandedPointerPressedHandler;
+    private readonly PointerEventHandler _expandedPointerMovedHandler;
+    private readonly PointerEventHandler _expandedPointerReleasedHandler;
+    private readonly PointerEventHandler _expandedPointerCanceledHandler;
+    private readonly PointerEventHandler _expandedPointerCaptureLostHandler;
+    private readonly PointerEventHandler _expandedPointerWheelChangedHandler;
+    private readonly PointerEventHandler _rootPointerPressedHandler;
     private readonly ThemeBackdrop _expandedBackdrop;
     private readonly ThemeSurface _compactSurface;
     private readonly ThemeSurface _expandedSurface;
@@ -130,6 +129,7 @@ public sealed partial class MainWindow : Window
     private readonly CancellationTokenSource _windowLifetime = new();
     private bool _runtimeVisible = true;
     private bool _stationTransitionPending;
+    private long? _stationPointerCollapseRequest;
     private long _stationHotSince;
     private long _stationOutsideSince;
     private long _ordinaryOutsideSince;
@@ -138,6 +138,8 @@ public sealed partial class MainWindow : Window
     private RectangleClip? _compactClip;
     private RectangleClip? _expandedClip;
     private RectangleClip? _stationTransitionClip;
+    private bool _stationTransitionClipActive;
+    private double _lastAnimatedCornerRadius = double.NaN;
     private Visual? _expandedCompositionVisual;
     private int _compactPreviewVersion;
     private double _transitionProgress;
@@ -152,6 +154,7 @@ public sealed partial class MainWindow : Window
     private uint _pressedPointerId;
     private Point _pressPointDip;
     private NativeMethods.POINT _pressCursorPx;
+    private NativeMethods.POINT? _widgetTouchPointPx;
     private NativeMethods.RECT _pressWindowBounds;
     private NativeMethods.RECT _positionedDragOriginBounds;
     private NativeMethods.RECT _dragCurrentBounds;
@@ -160,8 +163,12 @@ public sealed partial class MainWindow : Window
     private bool _widgetDragTopmost;
     private bool _draggingExpanded;
     private bool _nativeMouseCapture;
+    internal bool HasInitializedPlacementBounds { get; private set; }
+    private bool _positionOnFallbackDisplay;
+    private bool _expandedPositionOnFallbackDisplay;
     private bool _dragRenderingSubscribed;
     private bool _dragClockBoosted;
+    private CompositorClockBoostLease? _dragClockBoostLease;
     private DisplayInfo? _dragDisplay;
     private WindowAlignmentInsets? _dragAlignmentInsets;
     private WindowAlignmentState _windowAlignmentState;
@@ -184,8 +191,8 @@ public sealed partial class MainWindow : Window
     private SmoothScrollState _compactListScrollState = SmoothScrollState.Empty;
     private bool _smoothScrollRenderingSubscribed;
     private long _smoothScrollLastFrame;
+    private int _pendingWheelScroll = -1;
     private bool _canvasResizeProbeRunning;
-    private bool _canvasResizeLeftButtonDown;
     private bool _shellContextMenuOpen;
     private bool _contextMenuActivated;
     private bool _contextMenuCounted;
@@ -200,6 +207,8 @@ public sealed partial class MainWindow : Window
     private PointerPoint? _itemDragLastPointerPoint;
     private Point _itemDragPointerInWindow;
     private SmoothScrollState _itemDragScroll;
+    private readonly ScrollingScrollOptions _immediateScrollOptions =
+        new(ScrollingAnimationMode.Disabled, ScrollingSnapPointsMode.Ignore);
     private PointerDeviceType _itemDragPointerType;
     private readonly NativeMethods.HookProc _itemDragBoundaryHookProc;
     private IntPtr _itemDragBoundaryHook;
@@ -239,6 +248,7 @@ public sealed partial class MainWindow : Window
     private bool _catalogRefreshPending;
     private int _watcherRefreshPosted;
     private bool _catalogRefreshIconsPending;
+    private HashSet<string>? _catalogChangedIconNamesPending;
     private bool _catalogNotifyUnsupportedPending;
     private Task? _catalogRefreshTask;
     private long _itemDragLastFrame;
@@ -251,7 +261,6 @@ public sealed partial class MainWindow : Window
     private int _gapMaterializedRevision;
     private bool _gapTransitionCompleting;
     private TaskCompletionSource? _gapTransitionSettled;
-    private CancellationTokenSource? _catalogRefreshCancellation;
     private CancellationTokenSource? _shellPreparationCancellation;
     private long _catalogRefreshGeneration;
     private readonly RealizedItemRegistry<Border> _realizedItemHosts = new();
@@ -302,30 +311,35 @@ public sealed partial class MainWindow : Window
         _itemDragBoundaryHookProc = ItemDragBoundaryHookProc;
         InitializeComponent();
         SystemBackdrop = new TransparentWindowBackdrop();
-        _compactBackdrop.Attach(CompactSurfaceHost);
+        if (NeedsCompactSurface) EnsureCompactBackdropAttached();
         _expandedBackdrop.Attach(ExpandedSurfaceHost);
         ApplyExpandedContentInset();
         _rowLayout.DragSource = () => _itemReorderSession?.SourceIndex ?? -1;
         ItemsRepeater.ItemsSource = _items;
-        _compactSurface = new ThemeSurface(CompactFinishHost, CompactThumbnailHost, classicHost: CompactSurfaceHost);
-        _expandedSurface = new ThemeSurface(ExpandedFinishHost, ExpandedPanel, classicHost: ExpandedSurfaceHost);
+        _compactSurface = new ThemeSurface(CompactFinishHost, CompactThumbnailHost);
+        _expandedSurface = new ThemeSurface(ExpandedFinishHost, ExpandedPanel);
         _compactEdgeSurface = new ThemeEdgeSurface(CompactEdgeOverlay, CompactThumbnailHost);
         _expandedEdgeSurface = new ThemeEdgeSurface(ExpandedEdgeOverlay, IsDock ? ExpandedPanel : null);
-        CompactThumbnailHost.SizeChanged += (_, _) => UpdateSurfaceClips();
-        ExpandedPanel.SizeChanged += (_, _) => UpdateSurfaceClips();
-        ExpandedPanel.LayoutUpdated += (_, _) => RefreshCanvasResizeLayout();
-        WindowRoot.SizeChanged += (_, _) => UpdateSurfaceClips();
-        WindowRoot.Loaded += (_, _) =>
-        {
-            WindowRoot.XamlRoot.Changed += (_, _) => UpdateSurfaceClips();
-            UpdateSurfaceClips();
-        };
-        ExpandedView.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(ExpandedView_PointerPressed), handledEventsToo: true);
-        ExpandedView.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(ExpandedView_PointerMoved), handledEventsToo: true);
-        ExpandedView.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(ExpandedView_PointerReleased), handledEventsToo: true);
-        ExpandedView.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler(ExpandedView_PointerCanceled), handledEventsToo: true);
-        ExpandedView.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(ExpandedView_PointerCaptureLost), handledEventsToo: true);
-        ExpandedView.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(ExpandedView_PointerWheelChanged), handledEventsToo: true);
+        CompactThumbnailHost.SizeChanged += SurfaceHost_SizeChanged;
+        ExpandedPanel.SizeChanged += SurfaceHost_SizeChanged;
+        ExpandedPanel.LayoutUpdated += ExpandedPanel_LayoutUpdated;
+        WindowRoot.SizeChanged += SurfaceHost_SizeChanged;
+        WindowRoot.Loaded += WindowRoot_Loaded;
+        _expandedPointerPressedHandler = new PointerEventHandler(ExpandedView_PointerPressed);
+        _expandedPointerMovedHandler = new PointerEventHandler(ExpandedView_PointerMoved);
+        _expandedPointerReleasedHandler = new PointerEventHandler(ExpandedView_PointerReleased);
+        _expandedPointerCanceledHandler = new PointerEventHandler(ExpandedView_PointerCanceled);
+        _expandedPointerCaptureLostHandler = new PointerEventHandler(ExpandedView_PointerCaptureLost);
+        _expandedPointerWheelChangedHandler = new PointerEventHandler(ExpandedView_PointerWheelChanged);
+        _rootPointerPressedHandler = new PointerEventHandler(EndKeyboardNavigationOnPress);
+        ExpandedView.AddHandler(UIElement.PointerPressedEvent, _expandedPointerPressedHandler, handledEventsToo: true);
+        ExpandedView.AddHandler(UIElement.PointerMovedEvent, _expandedPointerMovedHandler, handledEventsToo: true);
+        ExpandedView.AddHandler(UIElement.PointerReleasedEvent, _expandedPointerReleasedHandler, handledEventsToo: true);
+        ExpandedView.AddHandler(UIElement.PointerCanceledEvent, _expandedPointerCanceledHandler, handledEventsToo: true);
+        ExpandedView.AddHandler(UIElement.PointerCaptureLostEvent, _expandedPointerCaptureLostHandler, handledEventsToo: true);
+        ExpandedView.AddHandler(UIElement.PointerWheelChangedEvent, _expandedPointerWheelChangedHandler, handledEventsToo: true);
+        ItemsScrollView.ScrollCompleted += ItemsScrollView_ScrollCompleted;
+        WindowRoot.AddHandler(UIElement.PointerPressedEvent, _rootPointerPressedHandler, handledEventsToo: true);
         WindowRoot.PointerEntered += WindowRoot_PointerEntered;
         WindowRoot.PointerExited += WindowRoot_PointerExited;
         Title = "TuckPane";
@@ -353,26 +367,20 @@ public sealed partial class MainWindow : Window
         _desktopRepairTimer.IsRepeating = true;
         _desktopRepairTimer.Tick += DesktopRepairTimer_Tick;
 
-        _stationPointerTimer = DispatcherQueue.CreateTimer();
-        _stationPointerTimer.Interval = TimeSpan.FromMilliseconds(
-            _host.State.GlobalSettings.PerformanceTuning.PointerPollMilliseconds);
-        _stationPointerTimer.IsRepeating = true;
-        _stationPointerTimer.Tick += StationPointerTimer_Tick;
-
         _watcherDebounceTimer = DispatcherQueue.CreateTimer();
         _watcherDebounceTimer.Interval = TimeSpan.FromMilliseconds(250);
         _watcherDebounceTimer.IsRepeating = false;
         _watcherDebounceTimer.Tick += WatcherDebounceTimer_Tick;
 
+        _watcherCooldownTimer = DispatcherQueue.CreateTimer();
+        _watcherCooldownTimer.Interval = TimeSpan.FromSeconds(30);
+        _watcherCooldownTimer.IsRepeating = false;
+        _watcherCooldownTimer.Tick += WatcherCooldownTimer_Tick;
+
         _interactionSaveTimer = DispatcherQueue.CreateTimer();
         _interactionSaveTimer.Interval = TimeSpan.FromMilliseconds(350);
         _interactionSaveTimer.IsRepeating = false;
         _interactionSaveTimer.Tick += async (_, _) => await SaveStateAsync();
-
-        _canvasResizeInputTimer = DispatcherQueue.CreateTimer();
-        _canvasResizeInputTimer.Interval = TimeSpan.FromMilliseconds(16);
-        _canvasResizeInputTimer.IsRepeating = true;
-        _canvasResizeInputTimer.Tick += (_, _) => PollCanvasResizeInput();
 
         _itemTouchHoldTimer = DispatcherQueue.CreateTimer();
         _itemTouchHoldTimer.Interval = TimeSpan.FromMilliseconds(LongPressMs);
@@ -391,6 +399,7 @@ public sealed partial class MainWindow : Window
         LocalizeContextMenu(ExpandedViewContextMenu);
         UpdateContentModeMenuItems();
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(CollapseButton, AppStrings.Get("Collapse"));
+        if (CompactWarningBadge.Visibility == Visibility.Visible) UpdateStorageAvailability(storageExists: false);
     }
 
     private void LocalizeContextMenu(MenuFlyout flyout)
@@ -472,23 +481,8 @@ public sealed partial class MainWindow : Window
         _outsideClickHook = new OutsideClickHook(_hwnd, DispatcherQueue, HandleOutsideClick);
         WindowId windowId = Win32Interop.GetWindowIdFromWindow(_hwnd);
         _appWindow = AppWindow.GetFromWindowId(windowId);
-        _appWindow.Changed += (_, change) =>
-        {
-            if (change.DidVisibilityChange) _host.RefreshDockRunningSubscription();
-        };
-        _appWindow.Closing += (_, args) =>
-        {
-            try
-            {
-                _compactBackdrop.DetachAndClose();
-                _expandedBackdrop.DetachAndClose();
-            }
-            catch (Exception ex)
-            {
-                args.Cancel = true;
-                AppLogger.Error("Cannot close organizer backdrops safely.", ex);
-            }
-        };
+        _appWindow.Changed += MainAppWindow_Changed;
+        _appWindow.Closing += MainAppWindow_Closing;
         if (_appWindow.Presenter is OverlappedPresenter presenter)
         {
             presenter.SetBorderAndTitleBar(false, false);
@@ -498,8 +492,27 @@ public sealed partial class MainWindow : Window
         }
         if (_definition.PlacementMode == OrganizerPlacementMode.Station) _appWindow.Hide();
         IntPtr desktopIconView = DesktopLayerService.FindDesktopIconView();
-        IntPtr initialOwner = desktopIconView != IntPtr.Zero ? desktopIconView : _host.Console.Hwnd;
+        IntPtr initialOwner = desktopIconView != IntPtr.Zero ? desktopIconView : _host.ResidentOwnerHwnd;
         _ = NativeMethods.SetWindowLongPtr(_hwnd, NativeMethods.GWLP_HWNDPARENT, initialOwner);
+    }
+
+    private void MainAppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs change)
+    {
+        if (change.DidVisibilityChange) _host.RefreshDockRunningSubscription();
+    }
+
+    private void MainAppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        try
+        {
+            if (_compactBackdropAttached) _compactBackdrop.DetachAndClose();
+            _expandedBackdrop.DetachAndClose();
+        }
+        catch (Exception ex)
+        {
+            args.Cancel = true;
+            AppLogger.Error("Cannot close organizer backdrops safely.", ex);
+        }
     }
 
     internal Task InitializeAsync() => _initializationTask ??= InitializeAndReportAsync();
@@ -532,71 +545,87 @@ public sealed partial class MainWindow : Window
         // A Station starts hidden. Native readiness must not wait for its first XAML load.
         if (_definition.PlacementMode == OrganizerPlacementMode.Station)
         {
-            DisplayInfo stationDisplay = DisplayPlacementService.GetDisplay(_definition.Position?.MonitorDevice);
+            DisplayInfo stationDisplay = DisplayPlacementService.ResolveDisplay(_definition.Position, out bool stationFallback);
+            _positionOnFallbackDisplay = stationFallback;
             _stationDisplay = stationDisplay;
-            bool stationScalesNormalized = NormalizeVisualScales(stationDisplay);
+            bool stationScalesNormalized = !stationFallback && NormalizeVisualScales(stationDisplay);
             _compactBounds = DisplayPlacementService.CalculateStationAnchor(stationDisplay, _definition.DockEdge, _definition.Position);
-            WidgetPosition stationPosition = DisplayPlacementService.Capture(_compactBounds);
-            bool correctedDisplay = !PositionsEqual(_definition.Position, stationPosition);
-            _definition.Position = stationPosition;
+            HasInitializedPlacementBounds = true;
+            bool correctedDisplay = false;
+            if (!stationFallback)
+            {
+                bool backfilled = DisplayPlacementService.BackfillMonitorIdentity(_definition.Position, stationDisplay, isFallback: false);
+                WidgetPosition stationPosition = DisplayPlacementService.Capture(_compactBounds);
+                correctedDisplay = backfilled || !PositionsEqual(_definition.Position, stationPosition);
+                _definition.Position = stationPosition;
+            }
             _desktopLayer = new DesktopLayerService(_hwnd, IntPtr.Zero);
             _appWindow?.Hide();
             CompactView.Visibility = Visibility.Collapsed;
             ExpandedView.Visibility = Visibility.Collapsed;
             _stationReady = true;
             RefreshPerformanceSettings();
-            AppLogger.Performance($"station-ready id={OrganizerId} display={stationDisplay.Device}");
-            if (correctedDisplay || stationScalesNormalized) await SaveStateAsync();
+            if (!stationFallback && (correctedDisplay || stationScalesNormalized)) await SaveStateAsync();
             return;
         }
 
-        await WaitForLoadedAsync();
+        if (!IsContained) await WaitForLoadedAsync();
         UpdateOrganizerName();
-        ApplyCompactScale();
+        ApplyCompactScale(repositionWindow: false);
 
-        int initialWidth = DipToPx(GetCompactWidthDip(), 1);
-        int initialHeight = DipToPx(GetCompactHeightDip(), 1);
-        NativeMethods.RECT firstPass = DisplayPlacementService.Restore(_definition.Position, initialWidth, initialHeight);
-        ApplyBounds(firstPass, show: !IsContained);
-        DisplayInfo display = DisplayPlacementService.ForBounds(firstPass);
-        double windowScale = Math.Max(1, WindowRoot.XamlRoot.RasterizationScale);
-        if (display.Monitor.Left == 0 && display.Monitor.Top == 0)
+        DisplayInfo display = DisplayPlacementService.ResolveDisplay(_definition.Position, out bool isFallback);
+        _positionOnFallbackDisplay = isFallback;
+        bool normalizedVisualScales = !isFallback && NormalizeVisualScales(display);
+        if (!isFallback && DisplayPlacementService.BackfillMonitorIdentity(_definition.Position, display, isFallback: false))
         {
-            windowScale = Math.Max(windowScale, NativeMethods.GetDpiForSystem() / 96d);
+            normalizedVisualScales = true;
         }
-        display = display with { Scale = Math.Max(display.Scale, windowScale) };
-        bool normalizedVisualScales = NormalizeVisualScales(display);
+        if (_definition.ExpandedPosition is { } savedExpanded)
+        {
+            DisplayInfo expandedDisplay = DisplayPlacementService.ResolveDisplay(savedExpanded, out bool expandedFallback);
+            _expandedPositionOnFallbackDisplay = expandedFallback;
+            if (!expandedFallback && DisplayPlacementService.BackfillMonitorIdentity(savedExpanded, expandedDisplay, isFallback: false))
+            {
+                normalizedVisualScales = true;
+            }
+        }
         int compactWidth = DipToPx(GetCompactWidthDip(), display.Scale);
         int compactHeight = DipToPx(GetCompactHeightDip(), display.Scale);
-        bool restoreAlignmentFrame = _definition.PlacementMode == OrganizerPlacementMode.Floating &&
+        bool restoreAlignmentFrame = !IsContained && _definition.PlacementMode == OrganizerPlacementMode.Floating &&
             (_host.State.GlobalSettings.WindowAlignmentEnabled ||
              _definition.Position is { } savedPosition &&
              (savedPosition.XDip < 0 || savedPosition.YDip < 0 ||
               savedPosition.XDip * display.Scale + compactWidth > display.Work.Width ||
               savedPosition.YDip * display.Scale + compactHeight > display.Work.Height));
-        _compactBounds = DisplayPlacementService.Restore(
+        _compactBounds = DisplayPlacementService.RestoreToDisplay(
             _definition.Position,
+            display,
             compactWidth,
             compactHeight);
         ApplyBounds(_compactBounds, show: !IsContained);
-        WindowRoot.UpdateLayout();
+        if (!IsContained) WindowRoot.UpdateLayout();
         if (restoreAlignmentFrame &&
             TryGetCompactAlignmentInsets(_compactBounds, out WindowAlignmentInsets restoreInsets))
         {
-            _compactBounds = DisplayPlacementService.Restore(
+            _compactBounds = DisplayPlacementService.RestoreToDisplay(
                 _definition.Position,
+                display,
                 compactWidth,
                 compactHeight,
                 restoreInsets);
         }
-        if (!IsContained && _definition.PlacementMode == OrganizerPlacementMode.Positioned &&
+        HasInitializedPlacementBounds = true;
+        if (!IsContained && !isFallback && _definition.PlacementMode == OrganizerPlacementMode.Positioned &&
             _host.FindCurrentPositionedPlacement(_definition.Id, _compactBounds) is { } positionedPlacement)
         {
+            bool moved = !RectsEqual(_compactBounds, positionedPlacement.Bounds);
             MoveToPositionedPlacement(positionedPlacement.Bounds, positionedPlacement.CompactScale);
-            _definition.Position = DisplayPlacementService.Capture(_compactBounds);
-            normalizedVisualScales = true;
+            if (moved)
+            {
+                _definition.Position = DisplayPlacementService.Capture(_compactBounds);
+                normalizedVisualScales = true;
+            }
         }
-        AppLogger.Info($"初始化 DPI={display.Scale:0.##}，收起窗口={_compactBounds.Width}x{_compactBounds.Height}px。");
         ApplyBounds(_compactBounds, show: !IsContained);
         if (normalizedVisualScales) await SaveStateAsync();
 
@@ -608,7 +637,7 @@ public sealed partial class MainWindow : Window
             _host.NotifyTransparencyFallback();
         }
         RefreshPerformanceSettings();
-        if (_storage.Exists) StartWatcher();
+        StartWatcher();
         await RefreshCatalogAsync(notifyUnsupported: true, refreshIcons: true);
         if (!IsContained) WindowRoot.Focus(FocusState.Programmatic);
         if (IsPermanentlyExpanded || Environment.GetEnvironmentVariable("GLASSFOLDER_TEST_EXPANDED") == "1")
@@ -656,7 +685,7 @@ public sealed partial class MainWindow : Window
         {
             // Show without activation before waiting for Loaded; initialization remains hidden.
             _desktopLayer?.SetExpanded(true, stayTopmost: true);
-            ApplyBounds(CalculateExpandedBounds(_compactBounds), show: true);
+            ApplyBounds(CalculateExpandedBounds(_compactBounds, _stationDisplay), show: true);
             await WaitForLoadedAsync();
             _windowLifetime.Token.ThrowIfCancellationRequested();
             UpdateOrganizerName();
@@ -664,7 +693,7 @@ public sealed partial class MainWindow : Window
             // Slow directory enumeration must not hold the station's expand/collapse state.
             _ = RunSafelyAsync(async () =>
             {
-                if (_storage.Exists) StartWatcher();
+                StartWatcher();
                 await RefreshCatalogAsync(notifyUnsupported: true, refreshIcons: true);
             }, "中转站目录刷新失败");
         }
@@ -805,7 +834,9 @@ public sealed partial class MainWindow : Window
 
     private void StartWatcher()
     {
-        if (_closing || !_storage.Exists || _watcher is not null) return;
+        if (_closing) return;
+        StartStoragePathWatcher();
+        if (_watcher is not null || !_storage.Exists) return;
         try { CreateWatcher(); }
         catch (Exception ex)
         {
@@ -819,6 +850,7 @@ public sealed partial class MainWindow : Window
         var watcher = new FileSystemWatcher(_storage.ItemsRoot)
         {
             IncludeSubdirectories = false,
+            InternalBufferSize = 65536,
             NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size
         };
         watcher.Changed += Watcher_Changed;
@@ -827,33 +859,75 @@ public sealed partial class MainWindow : Window
         watcher.Renamed += Watcher_Changed;
         watcher.Error += Watcher_Error;
         _watcher = watcher;
-        try { watcher.EnableRaisingEvents = true; }
+        try
+        {
+            watcher.EnableRaisingEvents = true;
+            _watcherCooldownTimer.Stop();
+        }
         catch { _watcher = null; watcher.Dispose(); throw; }
     }
 
     private void Watcher_Error(object sender, ErrorEventArgs args)
     {
         if (_closing || !ReferenceEquals(sender, _watcher)) return;
+        Interlocked.Exchange(ref _watcherFullIconRefresh, 1);
         AppLogger.Error("Directory watcher lost notifications", args.GetException());
         _ = DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_closing && ReferenceEquals(sender, _watcher)) RecoverWatcher();
+            if (_closing || !ReferenceEquals(sender, _watcher)) return;
+            _watcher.Dispose();
+            _watcher = null;
+            RecoverWatcher();
         });
     }
 
     private void RecoverWatcher()
     {
-        _ = _watcherRecovery.RequestAsync(() =>
+        _ = RecoverWatcherWithCooldownAsync();
+    }
+
+    private async Task RecoverWatcherWithCooldownAsync()
+    {
+        try
         {
-            if (_closing || !_storage.Exists) return false;
-            _watcher?.Dispose();
-            _watcher = null;
-            CreateWatcher();
-            return true;
-        }, () =>
+            await _watcherRecovery.RequestAsync(() =>
+            {
+                _watcher?.Dispose();
+                _watcher = null;
+                if (_closing || !_storage.Exists) return false;
+                CreateWatcher();
+                return true;
+            }, () =>
+            {
+                if (!_closing) _ = RunSafelyAsync(() => RefreshCatalogAsync(false, true), "目录监听恢复刷新失败");
+            });
+        }
+        catch (Exception ex)
         {
-            if (!_closing) _ = RunSafelyAsync(() => RefreshCatalogAsync(false, true), "目录监听恢复刷新失败");
-        });
+            AppLogger.Error("Directory watcher recovery failed", ex);
+        }
+        if (!_closing && _watcher is null)
+        {
+            _watcherCooldownTimer.Stop();
+            _watcherCooldownTimer.Start();
+        }
+    }
+
+    private void WatcherCooldownTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    {
+        if (_closing || _watcher is not null) return;
+        if (!_storage.Exists)
+        {
+            _watcherCooldownTimer.Stop();
+            _watcherCooldownTimer.Start();
+            return;
+        }
+        _watcherRecovery.HealthyChange();
+        StartWatcher();
+        if (_watcher is not null)
+        {
+            _ = RunSafelyAsync(() => RefreshCatalogAsync(false, true), "目录监听冷却恢复刷新失败");
+        }
     }
 
     private void Watcher_Changed(object sender, FileSystemEventArgs args)
@@ -868,7 +942,15 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (args is RenamedEventArgs { OldName: { } oldName, Name: { } newName } && sender is FileSystemWatcher watcher)
+        {
             _catalogRenames.Enqueue((watcher, oldName, newName));
+            RecordChangedWatcherName(oldName);
+            RecordChangedWatcherName(newName);
+        }
+        else
+        {
+            RecordChangedWatcherName(args.Name);
+        }
         Interlocked.Increment(ref _catalogRefreshGeneration);
         if (Interlocked.Exchange(ref _watcherRefreshPosted, 1) == 0)
         {
@@ -888,12 +970,36 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void RecordChangedWatcherName(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name) || _watcherChangedNames.Count >= 64)
+        {
+            Interlocked.Exchange(ref _watcherFullIconRefresh, 1);
+            return;
+        }
+        _watcherChangedNames.TryAdd(name, 0);
+    }
+
     private async void WatcherDebounceTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
     {
         Volatile.Write(ref _watcherRefreshPosted, 0);
+        bool fullRefresh = Interlocked.Exchange(ref _watcherFullIconRefresh, 0) != 0;
+        HashSet<string>? changedNames = null;
+        if (!_watcherChangedNames.IsEmpty)
+        {
+            if (!fullRefresh) changedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in _watcherChangedNames.Keys)
+            {
+                if (_watcherChangedNames.TryRemove(key, out _))
+                    changedNames?.Add(key);
+            }
+        }
         try
         {
-            await RefreshCatalogAsync(notifyUnsupported: true, refreshIcons: true);
+            await RefreshCatalogAsync(
+                notifyUnsupported: true,
+                refreshIcons: fullRefresh || changedNames is null || changedNames.Count == 0,
+                changedIconNames: fullRefresh ? null : changedNames);
         }
         catch (Exception ex)
         {
@@ -903,15 +1009,18 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private Task RefreshCatalogAsync(bool notifyUnsupported, bool refreshIcons = false)
+    private Task RefreshCatalogAsync(bool notifyUnsupported, bool refreshIcons = false, IReadOnlySet<string>? changedIconNames = null)
     {
         CancelMissingFileRename();
         _catalogRefreshPending = true;
         Interlocked.Increment(ref _catalogRefreshGeneration);
         _catalogNotifyUnsupportedPending |= notifyUnsupported;
         _catalogRefreshIconsPending |= refreshIcons;
-        if (_catalogRefreshTask is { IsCompleted: false })
-            _catalogRefreshCancellation?.Cancel();
+        if (!refreshIcons && changedIconNames is { Count: > 0 })
+        {
+            _catalogChangedIconNamesPending ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            _catalogChangedIconNamesPending.UnionWith(changedIconNames);
+        }
         return StartCatalogRefreshIfReady();
     }
 
@@ -925,6 +1034,7 @@ public sealed partial class MainWindow : Window
     {
         if (_closing || IsCatalogRefreshBlocked()) return Task.CompletedTask;
         if (_catalogRefreshTask is { IsCompleted: false }) return _catalogRefreshTask;
+        if (!_catalogRefreshPending) return Task.CompletedTask;
         _catalogRefreshTask = FlushCatalogRefreshesAsync();
         return _catalogRefreshTask;
     }
@@ -932,22 +1042,31 @@ public sealed partial class MainWindow : Window
     private async Task FlushCatalogRefreshesAsync()
     {
         Volatile.Write(ref _catalogScanActive, 1);
-        _catalogRefreshCancellation?.Cancel();
-        _catalogRefreshCancellation?.Dispose();
-        CancellationTokenSource refreshCancellation = new();
-        _catalogRefreshCancellation = refreshCancellation;
-        CancellationToken cancellationToken = refreshCancellation.Token;
+        CancellationToken cancellationToken = _windowLifetime.Token;
         try
         {
             while (_catalogRefreshPending && !_closing && !IsCatalogRefreshBlocked())
             {
                 bool notifyUnsupported = _catalogNotifyUnsupportedPending;
                 bool refreshIcons = _catalogRefreshIconsPending;
+                HashSet<string>? changedIconNames = _catalogChangedIconNamesPending;
                 _catalogRefreshPending = false;
                 _catalogNotifyUnsupportedPending = false;
                 _catalogRefreshIconsPending = false;
+                _catalogChangedIconNamesPending = null;
                 long generation = Volatile.Read(ref _catalogRefreshGeneration);
-                await RefreshCatalogCoreAsync(notifyUnsupported, refreshIcons, generation, cancellationToken);
+                if (!await RefreshCatalogCoreAsync(notifyUnsupported, refreshIcons, changedIconNames, generation, cancellationToken))
+                {
+                    // Preserve what a superseded scan was asked to do. A newer request
+                    // can share this flush, including its completion, when it is ready.
+                    _catalogNotifyUnsupportedPending |= notifyUnsupported;
+                    _catalogRefreshIconsPending |= refreshIcons;
+                    if (!refreshIcons && changedIconNames is { Count: > 0 })
+                    {
+                        _catalogChangedIconNamesPending ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        _catalogChangedIconNamesPending.UnionWith(changedIconNames);
+                    }
+                }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested || _closing)
@@ -957,15 +1076,6 @@ public sealed partial class MainWindow : Window
         finally
         {
             Volatile.Write(ref _catalogScanActive, 0);
-            if (ReferenceEquals(_catalogRefreshCancellation, refreshCancellation))
-            {
-                refreshCancellation.Dispose();
-                _catalogRefreshCancellation = null;
-            }
-            else
-            {
-                refreshCancellation.Dispose();
-            }
             if (_catalogRefreshPending && !_closing && !IsCatalogRefreshBlocked())
             {
                 _ = DispatcherQueue.TryEnqueue(() => _ = StartCatalogRefreshIfReady());
@@ -973,28 +1083,30 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task RefreshCatalogCoreAsync(
+    private async Task<bool> RefreshCatalogCoreAsync(
         bool notifyUnsupported,
         bool refreshIcons,
+        IReadOnlySet<string>? changedIconNames,
         long generation,
         CancellationToken cancellationToken)
     {
         long traceStart = AppLogger.PerformanceTraceEnabled ? Stopwatch.GetTimestamp() : 0;
         WidgetItem[] containedOrganizers = _host.GetContainedOrganizerItems(_definition.Id).ToArray();
-        var diskItemsTask = Task.Run(_storage.ReadItems, cancellationToken);
-        var unsupportedTask = Task.Run(() => _storage.ReadUnsupportedNames(), cancellationToken);
-        IReadOnlyList<WidgetItem> diskItems = await diskItemsTask;
-        IReadOnlyList<string> unsupportedNames = await unsupportedTask;
+        StorageService storage = _storage;
+        var (diskItems, unsupportedNames) = await Task.Run(
+            () => (storage.ReadCatalogItems(), storage.ReadUnsupportedNames()), cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        if (_closing || generation != Volatile.Read(ref _catalogRefreshGeneration)) return;
-        if (_dockIncomingGap is not null || _itemReorderSession is not null)
+        if (_closing || generation != Volatile.Read(ref _catalogRefreshGeneration)) return false;
+        if (IsCatalogRefreshBlocked())
         {
-            // A scan may have started before the external preview acquired the
-            // layout. Defer its UI commit as well as newly requested scans.
+            // A gesture may have acquired the layout while the scan was in progress.
             _catalogRefreshPending = true;
-            _catalogNotifyUnsupportedPending |= notifyUnsupported;
-            _catalogRefreshIconsPending |= refreshIcons;
-            return;
+            return false;
+        }
+        if (diskItems is null)
+        {
+            UpdateStorageAvailability(storageExists: false);
+            return true;
         }
         long traceUiStart = traceStart == 0 ? 0 : Stopwatch.GetTimestamp();
         Volatile.Write(ref _knownPortableNames, (IReadOnlySet<string>)diskItems
@@ -1037,8 +1149,11 @@ public sealed partial class MainWindow : Window
             await SaveStateAsync();
         }
 
-        RenderAll();
-        if (refreshIcons) RefreshRealizedIcons();
+        bool refreshCompactPreviewIcons = !_expanded && OrganizerKinds.IsRegular(_definition.PlacementMode) &&
+            (refreshIcons || (changedIconNames is { Count: > 0 } && _items.Take(CompactPreviewItemCount).Any(item => changedIconNames.Contains(item.RelativeName))));
+        RenderAll(refreshCompactIcons: refreshCompactPreviewIcons);
+        if (refreshIcons) RefreshRealizedIcons(onlyNames: null);
+        else if (changedIconNames is { Count: > 0 }) RefreshRealizedIcons(changedIconNames);
         _host.NotifyOrganizerPreviewChanged(_definition.Id);
 
         if (traceStart != 0)
@@ -1052,6 +1167,7 @@ public sealed partial class MainWindow : Window
             string message = AppStrings.Format("UnsupportedItemsFormat", string.Join(", ", addedUnsupported.Take(3)));
             ShowMessage(message, InfoBarSeverity.Warning);
         }
+        return true;
     }
 
     private void ReconcileCatalogItems(IReadOnlyList<WidgetItem> desired)
@@ -1068,10 +1184,10 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void RenderAll()
+    private void RenderAll(bool refreshCompactIcons)
     {
         UpdateOrganizerName();
-        RenderCompactPreview();
+        RenderCompactPreview(refreshIcons: refreshCompactIcons);
         RenderItems();
     }
 
@@ -1087,29 +1203,43 @@ public sealed partial class MainWindow : Window
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(CompactTile, $"OrganizerCompact-{_definition.Id:N}");
     }
 
-    private void RenderCompactPreview()
+    private void UpdateStorageAvailability(bool storageExists)
     {
-        bool storageExists = _storage.Exists;
         CompactWarningBadge.Visibility = storageExists ? Visibility.Collapsed : Visibility.Visible;
         string compactHelp = storageExists ? _definition.Name : AppStrings.Get("MissingStorage");
         ToolTipService.SetToolTip(CompactTile, storageExists && _definition.HideName ? null : compactHelp);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(CompactTile, storageExists ? string.Empty : compactHelp);
-        UpdateCompactThumbnailMetrics();
-        UpdateCompactPreviewItemScale();
-        _ = RenderCompactPreviewAsync(++_compactPreviewVersion);
+        bool showExpanded = !storageExists && OrganizerKinds.IsRegular(_definition.PlacementMode);
+        if (showExpanded || ExpandedStorageWarning.Visibility == Visibility.Visible)
+        {
+            ExpandedStorageWarning.Visibility = showExpanded ? Visibility.Visible : Visibility.Collapsed;
+            ToolTipService.SetToolTip(ExpandedStorageWarning, showExpanded ? AppStrings.Get("MissingStorageMessage") : null);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(ExpandedStorageWarningIcon, showExpanded ? compactHelp : string.Empty);
+        }
     }
 
-    private async Task RenderCompactPreviewAsync(int version)
+    private void RenderCompactPreview(bool refreshIcons = false)
+    {
+        UpdateStorageAvailability(_storage.Exists);
+        UpdateCompactThumbnailMetrics();
+        UpdateCompactPreviewItemScale();
+        _ = RenderCompactPreviewAsync(++_compactPreviewVersion, refreshIcons);
+    }
+
+    private async Task RenderCompactPreviewAsync(int version, bool refreshIcons)
     {
         IReadOnlyList<WidgetItem> preview = _items.Take(CompactPreviewItemCount).ToArray();
-        var bitmaps = new BitmapSource?[preview.Count];
+        var tasks = new Task<BitmapSource?>[preview.Count];
         for (int index = 0; index < preview.Count; index++)
         {
-            if (preview[index].Kind == WidgetItemKind.Organizer) continue;
-            bitmaps[index] = IsDocumentItem(preview[index])
-                ? GetDocumentIcon(preview[index])
-                : await GetIconThrottledAsync(preview[index].FullPath);
+            if (preview[index].Kind == WidgetItemKind.Organizer)
+                tasks[index] = Task.FromResult<BitmapSource?>(null);
+            else if (IsDocumentItem(preview[index]))
+                tasks[index] = Task.FromResult<BitmapSource?>(GetDocumentIcon(preview[index]));
+            else
+                tasks[index] = GetIconThrottledAsync(preview[index].FullPath, refresh: refreshIcons);
         }
+        BitmapSource?[] bitmaps = await Task.WhenAll(tasks);
         if (version != _compactPreviewVersion || _closing) return;
 
         Image[] images = [CompactPreviewImage0, CompactPreviewImage1, CompactPreviewImage2, CompactPreviewImage3];
@@ -1135,12 +1265,13 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void RefreshRealizedIcons()
+    private void RefreshRealizedIcons(IReadOnlySet<string>? onlyNames)
     {
         for (int index = 0; index < _items.Count; index++)
         {
             if (!TryGetRealizedItemHost(index, out Border host) || host.DataContext is not WidgetItem item ||
                 IsDocumentItem(item) || item.Kind == WidgetItemKind.Organizer) continue;
+            if (onlyNames is not null && !onlyNames.Contains(item.RelativeName)) continue;
             if (FindItemPart<Image>(host, "ItemImage") is Image image &&
                 FindItemPart<FontIcon>(host, "ItemFallbackIcon") is FontIcon fallback)
             {
@@ -1218,10 +1349,9 @@ public sealed partial class MainWindow : Window
         ItemsScrollView.HorizontalScrollMode = ScrollingScrollMode.Disabled;
         ItemsScrollView.VerticalScrollMode = ScrollingScrollMode.Enabled;
         ItemsScrollView.IgnoredInputKinds = ScrollingInputKinds.MouseWheel;
-        ItemsRepeater.Width = double.NaN;
-        ItemsRepeater.Height = double.NaN;
+        if (!double.IsNaN(ItemsRepeater.Height)) ItemsRepeater.Height = double.NaN;
         (double cellWidth, double cellHeight) = GetItemCellSizeDip(width, height);
-        ItemsRepeater.Width = width;
+        if (ItemsRepeater.Width != width) ItemsRepeater.Width = width;
         int columns = GetItemLayoutColumnCount();
         List<int> rows = OrganizerIconRows.DisplayRows(_definition, IsCompactList || _host.State.GlobalSettings.AutoFillIconRows, columns, _items.Count);
         _rowLayout.Configure(rows, columns, new Size(cellWidth, cellHeight), GetItemLayoutGapDip());
@@ -1298,6 +1428,7 @@ public sealed partial class MainWindow : Window
     private void ItemsRepeater_ElementClearing(ItemsRepeater sender, ItemsRepeaterElementClearingEventArgs args)
     {
         if (args.Element is not Border host) return;
+        _itemParts.Remove(host);
         CancelFileRenameForHost(host);
         if (FindItemPart<Image>(host, "ItemImage") is Image image)
             _pendingIconLoads.Remove(image);
@@ -1392,13 +1523,9 @@ public sealed partial class MainWindow : Window
         Size viewport = GetItemsViewportSize();
         SizePreparedElement(host, viewport.Width, viewport.Height);
 
-        if (FindItemPart<Grid>(host, "ItemIconContainer") is Grid iconContainer &&
-            FindItemPart<StackPanel>(host, "ItemContent") is StackPanel itemContent &&
-            FindItemPart<FontIcon>(host, "ItemFallbackIcon") is FontIcon fallback &&
-            FindItemPart<Image>(host, "ItemImage") is Image image &&
-            FindItemPart<OrganizerPreviewControl>(host, "OrganizerPreview") is OrganizerPreviewControl organizerPreview &&
-            FindItemPart<TextBlock>(host, "ItemNameText") is TextBlock name)
+        if (ResolveItemParts(host) is { } parts)
         {
+            var (iconContainer, itemContent, fallback, image, organizerPreview, name) = parts;
             bool compactList = IsCompactList;
             double contentScale = ContentScale;
             double compactListScale = _definition.CompactListItemScale * contentScale;
@@ -1447,7 +1574,7 @@ public sealed partial class MainWindow : Window
             name.HorizontalAlignment = compactList ? HorizontalAlignment.Stretch : HorizontalAlignment.Center;
             name.VerticalAlignment = VerticalAlignment.Center;
             name.TextAlignment = compactList ? TextAlignment.Left : TextAlignment.Center;
-            name.Foreground = CreateOrganizerTextBrush();
+            name.Foreground = _organizerTextBrush;
             name.Visibility = IsDock || ReferenceEquals(_fileRenameEdit?.Host, host) ? Visibility.Collapsed : Visibility.Visible;
             bool showOrganizerPreview = organizerItem && !compactList;
             organizerPreview.SetEdgeGlow(_host.State.GlobalSettings.EdgeGlowEnabled, IsDock, showOrganizerPreview);
@@ -1464,14 +1591,17 @@ public sealed partial class MainWindow : Window
             }
             if (showOrganizerPreview)
             {
-                object requestToken = new();
-                organizerPreview.RequestToken = requestToken;
-                _ = LoadOrganizerPreviewAsync(organizerPreview, item.OrganizerId!.Value, requestToken);
+                if (loadIcon || itemChanged || organizerPreview.RequestToken is null)
+                {
+                    object requestToken = new();
+                    organizerPreview.RequestToken = requestToken;
+                    _ = LoadOrganizerPreviewAsync(organizerPreview, item.OrganizerId!.Value, requestToken);
+                }
             }
             else if (organizerItem)
             {
                 organizerPreview.RequestToken = null;
-                image.Source = _organizerIcon;
+                image.Source = _host.OrganizerIcon;
             }
             else
             {
@@ -1636,7 +1766,7 @@ public sealed partial class MainWindow : Window
                 MaxWidth = 132,
                 FontFamily = new FontFamily("Segoe UI Variable Text"),
                 FontSize = 13,
-                Foreground = CreateOrganizerTextBrush(),
+                Foreground = _organizerTextBrush,
                 TextAlignment = TextAlignment.Center,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 IsHitTestVisible = false
@@ -1693,8 +1823,8 @@ public sealed partial class MainWindow : Window
             {
                 // Create the XAML image on its owning thread. Shell extraction runs in the background.
                 bitmap = dockPresentation
-                    ? await _iconCache.GetDockIconAsync(path, refresh)
-                    : await _iconCache.GetIconAsync(path, refresh);
+                    ? await _host.IconCache.GetDockIconAsync(path, refresh)
+                    : await _host.IconCache.GetIconAsync(path, refresh);
             }
             catch (Exception ex)
             {
@@ -1716,6 +1846,11 @@ public sealed partial class MainWindow : Window
         if (_closing || (_changingExpansionMode && !forMode) ||
             (_expanded && !_animating && _transitionProgress >= 1) || _hwnd == IntPtr.Zero ||
             (!_runtimeVisible && !IsContained && _definition.PlacementMode != OrganizerPlacementMode.Station)) return;
+        if (_watcher is null && _storage.Exists)
+        {
+            _watcherRecovery.HealthyChange();
+            StartWatcher();
+        }
         long requestVersion = ++_transitionRequestVersion;
         _transitionCancellation?.Cancel();
         bool IsCurrent() => IsCurrentTransitionRequest(requestVersion, modeCancellation);
@@ -1734,16 +1869,23 @@ public sealed partial class MainWindow : Window
         WidgetPosition? rememberedPosition = ShouldRememberExpandedPosition()
             ? _definition.ExpandedPosition
             : null;
+        bool expandedFallback = false;
         DisplayInfo targetDisplay = rememberedPosition is not null
-            ? DisplayPlacementService.GetDisplay(rememberedPosition.MonitorDevice)
+            ? DisplayPlacementService.ResolveDisplay(rememberedPosition, out expandedFallback)
             : (_definition.PlacementMode == OrganizerPlacementMode.Station
-            ? DisplayPlacementService.GetDisplay(_definition.Position?.MonitorDevice)
+            ? DisplayPlacementService.ResolveDisplay(_definition.Position, out expandedFallback)
             : DisplayPlacementService.ForBounds(compactOrigin));
-        if (rememberedPosition is null) targetDisplay = targetDisplay with
+        if (rememberedPosition is not null) _expandedPositionOnFallbackDisplay = expandedFallback;
+        bool backfilledExpandedMonitor = rememberedPosition is not null &&
+            DisplayPlacementService.BackfillMonitorIdentity(rememberedPosition, targetDisplay, expandedFallback);
+        if (targetDisplay.Scale <= 0)
         {
-            Scale = Math.Max(1, NativeMethods.GetDpiForWindow(_hwnd) / 96d)
-        };
-        if (NormalizeVisualScales(targetDisplay))
+            targetDisplay = targetDisplay with
+            {
+                Scale = Math.Max(1, NativeMethods.GetDpiForWindow(_hwnd) / 96d)
+            };
+        }
+        if (!expandedFallback && (NormalizeVisualScales(targetDisplay) || backfilledExpandedMonitor))
         {
             UpdateRealizedItems();
             RenderCompactPreview();
@@ -1768,19 +1910,16 @@ public sealed partial class MainWindow : Window
             }
             if (_definition.PlacementMode != OrganizerPlacementMode.Station && !contained &&
                 RectsEqual(currentBounds, _compactBounds)) _compactBounds = currentBounds;
-            NativeMethods.RECT expandedBounds = CalculateExpandedBounds(
-                compactOrigin,
-                rememberedPosition is null ? null : targetDisplay);
+            NativeMethods.RECT expandedBounds = CalculateExpandedBounds(compactOrigin, targetDisplay);
             if (rememberedPosition is not null)
             {
+                // Restore remembered expanded positions against the full work area (0-DIP edge),
+                // matching CommitWidgetDrag instead of pushing edge-placed windows 24 DIP inward.
                 expandedBounds = DisplayPlacementService.RestoreToDisplay(
                     rememberedPosition,
                     targetDisplay,
                     expandedBounds.Width,
                     expandedBounds.Height);
-                expandedBounds = DisplayPlacementService.Clamp(
-                    expandedBounds,
-                    DisplayPlacementService.GetExpandedWorkArea(targetDisplay));
             }
 
             if (continuingPath) expandedBounds = _collapseTransitionGeometry!.ExpandedBounds;
@@ -1857,7 +1996,7 @@ public sealed partial class MainWindow : Window
                 ExpandedView.Opacity = 1;
                 GetExpandedCompositionVisual().Scale = Vector3.One;
                 ClearStationTransitionVisuals();
-                if (IsPermanentlyExpanded && rememberedPosition is not null &&
+                if ((IsPermanentlyExpanded || ShouldRememberExpandedPosition()) && rememberedPosition is not null &&
                     TryGetLogicalWindowRect(out NativeMethods.RECT restoredWindow) &&
                     TryGetVisibleAlignmentFrame(ExpandedPanel, out NativeMethods.RECT restoredFrame))
                 {
@@ -1872,8 +2011,6 @@ public sealed partial class MainWindow : Window
                     WindowRoot.Focus(FocusState.Programmatic);
                 UpdateCanvasResizeEdgeWindows(show: true);
                 _host.RaiseActiveCompactOrganizerDrags(this);
-                _canvasResizeLeftButtonDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0;
-                _canvasResizeInputTimer.Start();
                 if (trace is not null) trace.Outcome = "completed";
             }
         }
@@ -1886,6 +2023,11 @@ public sealed partial class MainWindow : Window
         if (StaysExpanded || _changingExpansionMode && !forMode || !_runtimeVisible && _pendingExpansionModeApply) return;
         if (_closing || (!_expanded && !_animating && _transitionProgress <= 0) || _hwnd == IntPtr.Zero || _shellDragActive) return;
         _compactClicks.Reset();
+        if (_watcher is null && _storage.Exists)
+        {
+            _watcherRecovery.HealthyChange();
+            StartWatcher();
+        }
         long requestVersion = ++_transitionRequestVersion;
         _transitionCancellation?.Cancel();
         bool IsCurrent() => IsCurrentTransitionRequest(requestVersion, modeCancellation);
@@ -1905,8 +2047,6 @@ public sealed partial class MainWindow : Window
         try
         {
             RefreshPerformanceSettings();
-            _canvasResizeInputTimer.Stop();
-            _canvasResizeLeftButtonDown = false;
             UpdateCanvasResizeEdgeWindows(show: false);
             _externalHoverTimer.Stop();
             if (!TryGetLogicalWindowRect(out NativeMethods.RECT expandedBounds)) expandedBounds = CalculateExpandedBounds(compactTarget);
@@ -1990,7 +2130,6 @@ public sealed partial class MainWindow : Window
         _transitionProgress = 0;
         _transitionVelocity = 0;
         _collapseTransitionGeometry = null;
-        _canvasResizeInputTimer.Stop();
         _outsideClickHook?.Stop();
         UpdateCanvasResizeEdgeWindows(show: false);
         ExpandedView.Visibility = Visibility.Collapsed;
@@ -2031,56 +2170,12 @@ public sealed partial class MainWindow : Window
     {
         bool reducedMotion = !UseCustomAnimations;
         long previous = Stopwatch.GetTimestamp();
-        if (NativeMethods.TrySetCompositorClockBoost(true)) { }
-        try
-        {
-            while (true)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                long now = Stopwatch.GetTimestamp();
-                double measuredMilliseconds = Stopwatch.GetElapsedTime(previous, now).TotalMilliseconds;
-                double delta = Math.Clamp(measuredMilliseconds / 1000d, 1d / 240d, 1d / 30d);
-                previous = now;
-                if (reducedMotion)
-                {
-                    double step = delta / (ReducedMotionDurationMs / 1000d);
-                    _transitionProgress = MoveTowards(_transitionProgress, target, step);
-                    _transitionVelocity = 0;
-                }
-                else
-                {
-                    double response = _definition.PlacementMode == OrganizerPlacementMode.Station
-                        ? StationTransitionResponseSeconds
-                        : TransitionResponseSeconds;
-                    double omega = 9.2 / response;
-                    double displacement = _transitionProgress - target;
-                    double helper = _transitionVelocity + omega * displacement;
-                    double decay = Math.Exp(-omega * delta);
-                    _transitionProgress = Math.Clamp(target + (displacement + helper * delta) * decay, 0, 1);
-                    _transitionVelocity = (_transitionVelocity - omega * helper * delta) * decay;
-                }
-                ApplyTransitionFrame(_transitionProgress, reducedMotion);
-                if (Math.Abs(target - _transitionProgress) <= .001 && Math.Abs(_transitionVelocity) <= .01)
-                {
-                    _transitionProgress = target;
-                    _transitionVelocity = 0;
-                    ApplyTransitionFrame(target, reducedMotion);
-                    if (target == 0 && _definition.PlacementMode != OrganizerPlacementMode.Station)
-                        await WaitForNextRenderedAsync(cancellationToken);
-                    else
-                        await WaitForNextRenderAsync(cancellationToken);
-                    break;
-                }
-                await WaitForNextRenderAsync(cancellationToken);
-            }
-        }
-        finally
-        {
-            if (_transitionCancellation is null || _transitionCancellation.Token == cancellationToken)
-            {
-                _ = NativeMethods.TrySetCompositorClockBoost(false);
-            }
-        }
+        using IDisposable clockBoost = NativeMethods.AcquireCompositorClockBoost();
+        await RunTransitionFramesAsync(target, reducedMotion, previous, cancellationToken);
+        if (target == 0 && _definition.PlacementMode != OrganizerPlacementMode.Station)
+            await WaitForNextRenderedAsync(cancellationToken);
+        else
+            await WaitForNextRenderAsync(cancellationToken);
     }
 
     private void ApplyTransitionFrame(double progress, bool reducedMotion)
@@ -2092,7 +2187,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        ClearStationTransitionVisuals();
+        if (_stationTransitionClipActive) ClearStationTransitionVisuals();
         Visual expandedVisual = GetExpandedCompositionVisual();
         expandedVisual.CenterPoint = new Vector3(_transitionAnchorDip, 0);
         CompactView.Translation = _transitionCompactTranslation;
@@ -2122,18 +2217,22 @@ public sealed partial class MainWindow : Window
             reducedMotion);
 
         Visual expandedVisual = GetExpandedCompositionVisual();
-        expandedVisual.Scale = Vector3.One;
         _stationTransitionClip ??= expandedVisual.Compositor.CreateRectangleClip();
         _stationTransitionClip.Left = (float)frame.ClipLeft;
         _stationTransitionClip.Top = (float)frame.ClipTop;
         _stationTransitionClip.Right = (float)frame.ClipRight;
         _stationTransitionClip.Bottom = (float)frame.ClipBottom;
-        expandedVisual.Clip = _stationTransitionClip;
+        if (!_stationTransitionClipActive)
+        {
+            expandedVisual.Scale = Vector3.One;
+            expandedVisual.Clip = _stationTransitionClip;
+            CompactView.Opacity = 0;
+            CompactView.Translation = Vector3.Zero;
+            _stationTransitionClipActive = true;
+        }
 
         ExpandedContentLayer.Translation = new Vector3((float)frame.TranslationX, (float)frame.TranslationY, 0);
         ExpandedView.Opacity = frame.Opacity;
-        CompactView.Opacity = 0;
-        CompactView.Translation = Vector3.Zero;
         UpdateExpandedClipRadius(1);
     }
 
@@ -2142,6 +2241,7 @@ public sealed partial class MainWindow : Window
         Visual expandedVisual = GetExpandedCompositionVisual();
         if (_stationTransitionClip is not null && expandedVisual.Clip == _stationTransitionClip)
             expandedVisual.Clip = null;
+        _stationTransitionClipActive = false;
         expandedVisual.Scale = Vector3.One;
         ExpandedContentLayer.Translation = Vector3.Zero;
     }
@@ -2157,17 +2257,18 @@ public sealed partial class MainWindow : Window
             image.Source = null;
         }
         ApplyOrganizerPreviewLayout(preview, items.Length);
+        List<Task>? loadTasks = null;
         for (int index = 0; index < items.Length; index++)
         {
             Image image = preview.Images[index];
             WidgetItem item = items[index];
             string iconKey = IsDocumentItem(item) ? item.RelativeName : item.FullPath;
             image.Tag = iconKey;
-            if (item.Kind == WidgetItemKind.Organizer) image.Source = _organizerIcon;
+            if (item.Kind == WidgetItemKind.Organizer) image.Source = _host.OrganizerIcon;
             else if (IsDocumentItem(item)) image.Source = GetDocumentIcon(item);
-            else await LoadIconAsync(image, item.FullPath);
-            if (!ReferenceEquals(preview.RequestToken, requestToken)) return;
+            else (loadTasks ??= []).Add(LoadIconAsync(image, item.FullPath));
         }
+        if (loadTasks is { Count: > 0 }) await Task.WhenAll(loadTasks);
     }
 
     private static void ApplyOrganizerPreviewLayout(OrganizerPreviewControl preview, int itemCount)
@@ -2328,12 +2429,13 @@ public sealed partial class MainWindow : Window
 
     private NativeMethods.RECT CalculateExpandedBounds(NativeMethods.RECT compact, DisplayInfo? targetDisplay = null)
     {
-        DisplayInfo display = targetDisplay ?? ((_definition.PlacementMode == OrganizerPlacementMode.Station
-                ? DisplayPlacementService.GetDisplay(_definition.Position?.MonitorDevice)
-                : DisplayPlacementService.ForBounds(compact)) with
-            {
-                Scale = Math.Max(1, NativeMethods.GetDpiForWindow(_hwnd) / 96d)
-            });
+        DisplayInfo display = targetDisplay ?? (_definition.PlacementMode == OrganizerPlacementMode.Station
+            ? DisplayPlacementService.ResolveDisplay(_definition.Position, out _)
+            : DisplayPlacementService.ForBounds(compact));
+        if (display.Scale <= 0)
+        {
+            display = display with { Scale = Math.Max(1, NativeMethods.GetDpiForWindow(_hwnd) / 96d) };
+        }
         if (_definition.PlacementMode == OrganizerPlacementMode.Station)
         {
             return DisplayPlacementService.CalculateStationBounds(
@@ -2346,7 +2448,8 @@ public sealed partial class MainWindow : Window
                 _definition.ManualCanvasBaseWidthDip,
                 _definition.ManualCanvasBaseHeightDip);
         }
-        if (_host.UsesUnifiedExpanded(_definition)) display = DisplayPlacementService.GetDisplay(display.Device);
+        if (_host.UsesUnifiedExpanded(_definition))
+            display = DisplayPlacementService.ResolveDisplay(display.MonitorId, display.Device, out _);
         double? baseWidth = IsCompactList ? _definition.CompactListCanvasWidthDip : _definition.ManualCanvasBaseWidthDip;
         double? baseHeight = IsCompactList ? _definition.CompactListCanvasHeightDip : _definition.ManualCanvasBaseHeightDip;
         double canvas = IsCompactList ? 1 : _definition.CanvasScale;
@@ -2366,11 +2469,15 @@ public sealed partial class MainWindow : Window
             _definition.PlacementMode,
             IsPermanentlyExpanded);
 
-    private void CaptureExpandedPosition()
+    private void CaptureExpandedPosition(bool userInitiated = false)
     {
         if (IsDock) { CaptureDockCenter(); return; }
+        if (!userInitiated && _expandedPositionOnFallbackDisplay) return;
         if (ShouldRememberExpandedPosition() && TryGetLogicalWindowRect(out NativeMethods.RECT bounds))
+        {
+            if (userInitiated) _expandedPositionOnFallbackDisplay = false;
             _definition.ExpandedPosition = DisplayPlacementService.Capture(bounds, _hwnd);
+        }
     }
 
     private void CompactTile_PointerPressed(object sender, PointerRoutedEventArgs e)
@@ -2417,7 +2524,7 @@ public sealed partial class MainWindow : Window
 
     private bool TryBeginCanvasResize(CanvasResizeEdge requestedEdge = CanvasResizeEdge.None)
     {
-        if (_organizerTitleEdit.IsBusy || _closing || _widgetGesture.IsCompleting || _resizeGesture.IsCompleting ||
+        if (_organizerTitleEdit.IsBusy || _closing || _host.IsExitInProgress || _widgetGesture.IsCompleting || _resizeGesture.IsCompleting ||
             _shellDropFinalizing || _itemReorderProbeRunning) return false;
         if (IsDock || _definition.PlacementMode == OrganizerPlacementMode.Station || !_expanded || _animating ||
             _canvasResize is not null || _shellDragActive || _itemReorderSession is not null ||
@@ -2485,37 +2592,6 @@ public sealed partial class MainWindow : Window
         ResetHoverWave();
         SetCanvasResizeCursor(edge);
         return true;
-    }
-
-    private void PollCanvasResizeInput()
-    {
-        bool leftButtonDown = (NativeMethods.GetAsyncKeyState(NativeMethods.VK_LBUTTON) & 0x8000) != 0;
-        if (!_expanded || _animating || !NativeMethods.GetCursorPos(out NativeMethods.POINT cursor))
-        {
-            _canvasResizeLeftButtonDown = leftButtonDown;
-            return;
-        }
-
-        CanvasResizeEdge edge = _canvasResize?.Edge ?? GetCanvasResizeEdge(cursor);
-        if (_canvasResizeProbeRunning)
-        {
-            _canvasResizeLeftButtonDown = leftButtonDown;
-            return;
-        }
-        if (_canvasResize is null)
-        {
-            if (leftButtonDown && !_canvasResizeLeftButtonDown && edge != CanvasResizeEdge.None)
-                _ = TryBeginCanvasResize(edge);
-        }
-        else if (leftButtonDown)
-        {
-            CommitCanvasResize(cursor);
-        }
-        else
-        {
-            _ = FinishCanvasResizeAsync(cursor);
-        }
-        _canvasResizeLeftButtonDown = leftButtonDown;
     }
 
     private void AttachCanvasResizeWindowProc(IntPtr window)
@@ -2613,7 +2689,17 @@ public sealed partial class MainWindow : Window
         ResetHoverWave();
         _widgetDragging = false;
         _pressStartedAt = Stopwatch.GetTimestamp();
-        _ = NativeMethods.GetCursorPos(out _pressCursorPx);
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Touch)
+        {
+            UpdateWidgetTouchPoint(e);
+            if (_widgetTouchPointPx is not { } contact)
+            {
+                ResetCompactPress();
+                return;
+            }
+            _pressCursorPx = contact;
+        }
+        else _ = NativeMethods.GetCursorPos(out _pressCursorPx);
         _ = TryGetLogicalWindowRect(out _pressWindowBounds);
         _dragAlignmentInsets = TryGetWindowAlignmentFrame(out NativeMethods.RECT alignmentFrame)
                 ? WindowAlignmentInsets.From(_pressWindowBounds, alignmentFrame)
@@ -2629,6 +2715,11 @@ public sealed partial class MainWindow : Window
         {
             _ = NativeMethods.SetCapture(_hwnd);
             _nativeMouseCapture = NativeMethods.GetCapture() == _hwnd;
+            if (!_nativeMouseCapture && !captureTarget.CapturePointer(e.Pointer))
+            {
+                ResetCompactPress();
+                return;
+            }
         }
         else if (!captureTarget.CapturePointer(e.Pointer))
         {
@@ -2659,7 +2750,13 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (!_pressActive || !_draggingExpanded || e.Pointer.PointerId != _pressedPointerId) return;
-        if (e.Pointer.PointerDeviceType != PointerDeviceType.Mouse && !_widgetDragging)
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse && _nativeMouseCapture) return;
+        UpdateWidgetTouchPoint(e);
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse && _widgetMousePress)
+        {
+            TryStartMouseWidgetDrag();
+        }
+        if (!_widgetDragging && !_widgetMousePress)
         {
             Point current = e.GetCurrentPoint(ExpandedView).Position;
             _ = _longPressGesture.Move(current.X, current.Y);
@@ -2682,6 +2779,7 @@ public sealed partial class MainWindow : Window
         }
         if (_pressActive && _draggingExpanded && e.Pointer.PointerId == _pressedPointerId)
         {
+            UpdateWidgetTouchPoint(e);
             await RunSafelyAsync(() => FinishCompactPressAsync(allowOpen: true), "展开窗口拖动取消失败");
             e.Handled = true;
         }
@@ -2704,11 +2802,18 @@ public sealed partial class MainWindow : Window
     private void ExpandedView_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
     {
         if (e.Handled) return; // A hover proxy also bubbles through ExpandedView's handled-events listener.
+        if (IsDock)
+        {
+            _compactClicks.Reset();
+            Dock_PointerWheelChanged(e);
+            return;
+        }
+        PointerPoint point = e.GetCurrentPoint(ItemsScrollView);
+        if (point.Properties.IsHorizontalMouseWheel) return;
         _compactClicks.Reset();
-        if (IsDock) { Dock_PointerWheelChanged(e); return; }
         if (_itemReorderSession is { } drag && (drag.State != ItemDragState.InternalPreview ||
             drag.IsNativeDragging || _itemDragPointerId == 0 || _shellPromotionPending)) return;
-        Point pointerPosition = e.GetCurrentPoint(ItemsScrollView).Position;
+        Point pointerPosition = point.Position;
         bool pointerInsideList = pointerPosition.X >= 0 && pointerPosition.Y >= 0 &&
             pointerPosition.X <= ItemsScrollView.ActualWidth &&
             pointerPosition.Y <= ItemsScrollView.ActualHeight || HoverItemAtViewportPoint(pointerPosition) is not null;
@@ -2732,7 +2837,6 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        PointerPoint point = e.GetCurrentPoint(ItemsScrollView);
         e.Handled = true;
         if (action == OrganizerWheelAction.ScrollReorder)
         {
@@ -2773,6 +2877,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        if (_host.IsExitInProgress) return;
         _gridScrollState = _gridScrollState with { Remainder = 0 };
         _compactListScrollState = _compactListScrollState with { Remainder = 0 };
         _wheelDeltaRemainder += point.Properties.MouseWheelDelta;
@@ -2940,7 +3045,7 @@ public sealed partial class MainWindow : Window
             UpdateSurfaceClips();
             if (NativeMethods.GetCursorPos(out cursor)) SetCanvasResizeCursor(GetCanvasResizeEdge(cursor));
             _interactionSaveTimer.Stop();
-            CaptureExpandedPosition();
+            CaptureExpandedPosition(userInitiated: true);
         }
         finally { CompleteUnifiedResize(); }
         await SaveStateAsync();
@@ -3146,15 +3251,23 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse)
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse && _nativeMouseCapture)
         {
             return;
         }
 
+        UpdateWidgetTouchPoint(e);
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse && _widgetMousePress)
+        {
+            TryStartMouseWidgetDrag();
+        }
         if (!_widgetDragging)
         {
-            Point current = e.GetCurrentPoint(CompactTile).Position;
-            _ = _longPressGesture.Move(current.X, current.Y);
+            if (!_widgetMousePress)
+            {
+                Point current = e.GetCurrentPoint(CompactTile).Position;
+                _ = _longPressGesture.Move(current.X, current.Y);
+            }
             return;
         }
 
@@ -3166,13 +3279,23 @@ public sealed partial class MainWindow : Window
     private IntPtr GestureWindowProc(IntPtr hWnd, uint message, UIntPtr wParam, IntPtr lParam, UIntPtr subclassId, IntPtr referenceData)
     {
         if (SystemAppearanceWatcher.IsAppearanceMessage(message)) _systemAppearance.QueueCheck();
-        if (message is 0x02E0 or 0x007E) // WM_DPICHANGED / WM_DISPLAYCHANGE
+        if (message is NativeMethods.WM_DPICHANGED or NativeMethods.WM_DISPLAYCHANGE)
         {
+            DisplayPlacementService.InvalidateDisplayCache();
             ResetHoverWave();
             _host.QueueUnifiedExpandedDisplayRefresh();
+            if (message == NativeMethods.WM_DISPLAYCHANGE)
+            {
+                _host.QueueDisplayTopologyRefresh();
+            }
+            else
+            {
+                _ = DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!_closing) HandleDisplayTopologyChanged();
+                });
+            }
         }
-        if (IsDock && message is 0x02E0 or 0x007E) // WM_DPICHANGED / WM_DISPLAYCHANGE
-            DispatcherQueue.TryEnqueue(() => { if (!_closing) { _dockRegionKey = null; ApplyDockLayout(); } });
         if (message == NativeMethods.WM_MOUSEMOVE && _shellDragActive)
         {
             DragMessageRelay.Complete(ref _itemDragOleMouseMovePending);
@@ -3283,15 +3406,32 @@ public sealed partial class MainWindow : Window
         return false;
     }
 
+    private void UpdateWidgetTouchPoint(PointerRoutedEventArgs e)
+    {
+        if (e.Pointer.PointerDeviceType != PointerDeviceType.Touch) return;
+        // Cache the screen point from the captured touch while XAML and its window still share this frame's origin.
+        Point local = e.GetCurrentPoint(WindowRoot).Position;
+        double scale = WindowRoot.XamlRoot?.RasterizationScale ?? 1;
+        var point = new NativeMethods.POINT { X = (int)Math.Round(local.X * scale), Y = (int)Math.Round(local.Y * scale) };
+        if (NativeMethods.ClientToScreen(_hwnd, ref point)) _widgetTouchPointPx = point;
+    }
+
+    private static bool TryReadWidgetDragPoint(NativeMethods.POINT? contact, out NativeMethods.POINT point)
+    {
+        if (contact is not { } touchPoint) return NativeMethods.GetCursorPos(out point);
+        point = touchPoint;
+        return true;
+    }
+
     private void UpdateWidgetDragFromCursor()
     {
-        if (!_widgetDragging || !NativeMethods.GetCursorPos(out NativeMethods.POINT cursor)) return;
+        if (!_widgetDragging || !TryReadWidgetDragPoint(_widgetTouchPointPx, out NativeMethods.POINT cursor)) return;
         CommitWidgetDrag(cursor);
     }
 
     private void QueueWidgetDragFromCursor()
     {
-        if (_widgetDragging && NativeMethods.GetCursorPos(out NativeMethods.POINT cursor))
+        if (_widgetDragging && TryReadWidgetDragPoint(_widgetTouchPointPx, out NativeMethods.POINT cursor))
             QueueWidgetDragCursor(cursor);
     }
 
@@ -3314,7 +3454,7 @@ public sealed partial class MainWindow : Window
         {
             NativeMethods.POINT cursor;
             if (_hasPendingWidgetDragCursor) cursor = _pendingWidgetDragCursor;
-            else if (!NativeMethods.GetCursorPos(out cursor)) return;
+            else if (!TryReadWidgetDragPoint(_widgetTouchPointPx, out cursor)) return;
             _hasPendingWidgetDragCursor = false;
             CommitWidgetDrag(cursor);
         }
@@ -3433,6 +3573,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        UpdateWidgetTouchPoint(e);
         await RunSafelyAsync(() => FinishCompactPressAsync(allowOpen: true), "收起窗口拖动结束失败");
         e.Handled = true;
     }
@@ -3457,7 +3598,7 @@ public sealed partial class MainWindow : Window
         {
             _widgetDragging = true;
             SetTimerRunning(_desktopRepairTimer, false);
-            SetTimerRunning(_stationPointerTimer, false);
+            _host.SetOrganizerPointerPolling(this, false);
             if (!_draggingExpanded && !IsContained && _definition.PlacementMode != OrganizerPlacementMode.Station)
             {
                 _desktopLayer?.SetExpanded(true, stayTopmost: true);
@@ -3501,6 +3642,7 @@ public sealed partial class MainWindow : Window
         bool wasExpandedDrag = _draggingExpanded;
         bool canOpen = allowOpen && releaseResult == LongPressResult.Open;
         bool editTitle = canOpen && _pressedOrganizerTitle && !wasDragging;
+        NativeMethods.POINT? touchDropPoint = _widgetTouchPointPx;
         int offeredFrames = 0;
         int committedFrames = 0;
         int renderTicks = 0;
@@ -3522,8 +3664,10 @@ public sealed partial class MainWindow : Window
         {
             await _host.WaitForOrganizerDragHoverAsync(this);
             if (_closing) return;
-            AppLogger.Performance($"组件拖动 {dragDurationMs:0}ms，鼠标消息 {offeredFrames} 次，合成节拍 {renderTicks} 次，移动提交 {committedFrames} 次，时钟保活={clockBoosted}。");
-            if (!wasExpandedDrag && NativeMethods.GetCursorPos(out NativeMethods.POINT dropPoint))
+            if (AppLogger.PerformanceTraceEnabled)
+                AppLogger.Performance($"组件拖动 {dragDurationMs:0}ms，鼠标消息 {offeredFrames} 次，合成节拍 {renderTicks} 次，移动提交 {committedFrames} 次，时钟保活={clockBoosted}。");
+            if (!wasExpandedDrag && (touchDropPoint is null || allowOpen) &&
+                TryReadWidgetDragPoint(touchDropPoint, out NativeMethods.POINT dropPoint))
             {
                 try
                 {
@@ -3551,12 +3695,13 @@ public sealed partial class MainWindow : Window
             }
             else if (wasExpandedDrag && ShouldRememberExpandedPosition())
             {
-                CaptureExpandedPosition();
+                CaptureExpandedPosition(userInitiated: true);
                 await SaveStateAsync();
             }
             else if (_definition.PlacementMode == OrganizerPlacementMode.Station && wasExpandedDrag)
             {
-                DisplayInfo display = DisplayPlacementService.GetDisplay(_definition.Position?.MonitorDevice);
+                DisplayInfo display = DisplayPlacementService.ForBounds(_dragCurrentBounds);
+                _positionOnFallbackDisplay = false;
                 _stationDisplay = display;
                 _definition.Position = DisplayPlacementService.CaptureStationPosition(display, _definition.DockEdge, _dragCurrentBounds);
                 _compactBounds = DisplayPlacementService.CalculateStationAnchor(display, _definition.DockEdge, _definition.Position);
@@ -3576,6 +3721,7 @@ public sealed partial class MainWindow : Window
                     }
                     else
                     {
+                        _positionOnFallbackDisplay = false;
                         MoveToPositionedPlacement(placement.Bounds, placement.CompactScale);
                         _definition.Position = DisplayPlacementService.Capture(_compactBounds, _hwnd);
                         await SaveStateAsync();
@@ -3584,6 +3730,7 @@ public sealed partial class MainWindow : Window
             }
             else if (!wasExpandedDrag)
             {
+                _positionOnFallbackDisplay = false;
                 _definition.Position = DisplayPlacementService.Capture(_compactBounds, _hwnd);
                 await SaveStateAsync();
             }
@@ -3610,6 +3757,7 @@ public sealed partial class MainWindow : Window
     {
         _pressedOrganizerTitle = false;
         _widgetMousePress = false;
+        _widgetTouchPointPx = null;
         _longPressTimer.Stop();
         _longPressGesture.Reset();
         _pressActive = false;
@@ -3703,9 +3851,10 @@ public sealed partial class MainWindow : Window
             CompositionTarget.Rendering += DragRendering;
             _dragRenderingSubscribed = true;
         }
-        if (_nativeMouseCapture && !_dragClockBoosted && NativeMethods.TrySetCompositorClockBoost(true))
+        if (_nativeMouseCapture && !_dragClockBoosted)
         {
-            _dragClockBoosted = true;
+            _dragClockBoostLease = NativeMethods.AcquireCompositorClockBoost();
+            _dragClockBoosted = _dragClockBoostLease.IsActive;
         }
     }
 
@@ -3718,7 +3867,8 @@ public sealed partial class MainWindow : Window
         }
         if (_dragClockBoosted)
         {
-            _ = NativeMethods.TrySetCompositorClockBoost(false);
+            _dragClockBoostLease?.Dispose();
+            _dragClockBoostLease = null;
             _dragClockBoosted = false;
         }
     }
@@ -4249,7 +4399,7 @@ public sealed partial class MainWindow : Window
         if (session.IsActive && !session.IsNativeDragging)
         {
             e.Handled = true;
-            if (!IsDock && !IsCompactList && _itemDragHost is { } host)
+            if (!IsCompactList && _itemDragHost is { } host)
                 UpdateOrganizerDragTarget(session, e.GetCurrentPoint(ItemsRepeater).Position, host.Width, host.Height);
             await CommitItemReorderAsync(session);
         }
@@ -4649,8 +4799,7 @@ public sealed partial class MainWindow : Window
         _itemDragScroll = OrganizerScrollMath.QueueTarget(_itemDragScroll, delta, ItemsScrollView.ScrollableHeight);
         if (_itemDragScroll.TargetOffset == _itemDragScroll.CurrentOffset) return;
         _itemDragScroll = _itemDragScroll with { CurrentOffset = _itemDragScroll.TargetOffset };
-        ItemsScrollView.ScrollTo(0, _itemDragScroll.TargetOffset,
-            new ScrollingScrollOptions(ScrollingAnimationMode.Disabled, ScrollingSnapPointsMode.Ignore));
+        ItemsScrollView.ScrollTo(0, _itemDragScroll.TargetOffset, _immediateScrollOptions);
     }
 
     private void UpdateOrganizerDragTarget(ItemReorderSession session, Point point, double width, double height)
@@ -4677,10 +4826,16 @@ public sealed partial class MainWindow : Window
 
     private void ApplyAllProvisionalItemVisuals(bool animate)
     {
-        for (int index = 0; index < _items.Count; index++)
+        foreach (Border host in _itemMotionStates.Keys)
         {
-            if (TryGetRealizedItemHost(index, out Border host)) ApplyProvisionalItemVisual(host, index, animate);
+            if (TryGetRealizedItemIndex(host, out int index)) ApplyProvisionalItemVisual(host, index, animate);
         }
+    }
+
+    private bool TryGetRealizedItemIndex(Border host, out int index)
+    {
+        index = ItemsRepeater.GetElementIndex(host);
+        return TryGetRealizedItemHost(index, out Border registeredHost) && ReferenceEquals(host, registeredHost);
     }
 
     private void ApplyProvisionalItemVisual(Border host, int index, bool animate)
@@ -4770,9 +4925,11 @@ public sealed partial class MainWindow : Window
     {
         if (_itemReorderSession is not { } session || _gapTransitionFrom is not { } from || _gapTransitionTo is not { } to) return;
         int columns = GetItemLayoutColumnCount();
-        for (int index = 0; index < _items.Count && index < from.Length && index < to.Length; index++)
+        double gap = GetItemLayoutGapDip();
+        foreach ((Border host, ItemMotionState motion) in _itemMotionStates)
         {
-            if (index == session.SourceIndex || !TryGetRealizedItemHost(index, out Border host)) continue;
+            if (!TryGetRealizedItemIndex(host, out int index) ||
+                index == session.SourceIndex || index >= from.Length || index >= to.Length) continue;
             Vector2 value = GridGapTransitionMath.GetTranslation(
                 index,
                 from[index],
@@ -4780,17 +4937,17 @@ public sealed partial class MainWindow : Window
                 columns,
                 Math.Max(1, host.Width),
                 Math.Max(1, host.Height),
-                GetItemLayoutGapDip(),
+                gap,
                 progress);
-            ItemMotionState motion = GetItemMotion(host);
-            motion.Translation = new Vector3(value, 0);
+            Vector3 translation = new(value, 0);
+            if (motion.Translation != translation) host.Translation = translation;
+            if (motion.Scale != Vector3.One) host.Scale = Vector3.One;
+            motion.Translation = translation;
             motion.TranslationTarget = motion.Translation;
             motion.TranslationVelocity = Vector3.Zero;
             motion.Scale = Vector3.One;
             motion.ScaleTarget = Vector3.One;
             motion.ScaleVelocity = Vector3.Zero;
-            host.Translation = motion.Translation;
-            host.Scale = Vector3.One;
         }
     }
 
@@ -5175,25 +5332,8 @@ public sealed partial class MainWindow : Window
     {
         if (_itemReorderSession is not null || _shellDragActive) return;
         StopNativeItemMotionRendering(snapToTargets: false);
-        var repaired = new List<object>();
-        float maximumOffset = 0;
         foreach ((Border host, ItemMotionState motion) in _itemMotionStates)
         {
-            float offset = Math.Max(motion.Translation.Length(), motion.TranslationTarget.Length());
-            float diagnosticThreshold = reason == "FlipTimeout" ? .02f : 1f;
-            if (offset >= diagnosticThreshold ||
-                reason == "FlipTimeout" && motion.TranslationVelocity.LengthSquared() >= .01f)
-            {
-                maximumOffset = Math.Max(maximumOffset, offset);
-                repaired.Add(new
-                {
-                    identity = host.DataContext is WidgetItem item ? item.RelativeName : host.Tag as string ?? "unknown",
-                    x = motion.Translation.X,
-                    y = motion.Translation.Y,
-                    targetX = motion.TranslationTarget.X,
-                    targetY = motion.TranslationTarget.Y
-                });
-            }
             motion.Translation = Vector3.Zero;
             motion.TranslationTarget = Vector3.Zero;
             motion.TranslationVelocity = Vector3.Zero;
@@ -5204,16 +5344,6 @@ public sealed partial class MainWindow : Window
             host.Scale = Vector3.One;
         }
         _itemMotionStates.Clear();
-        if (repaired.Count > 0)
-        {
-            AppLogger.Info("换序回位修复JSON=" + JsonSerializer.Serialize(new
-            {
-                reason,
-                repairedCount = repaired.Count,
-                maximumOffset,
-                items = repaired
-            }));
-        }
     }
 
     private void BeginNoteDragPreparation(ItemReorderSession session)
@@ -5435,7 +5565,8 @@ public sealed partial class MainWindow : Window
             }
             _hasContainedDragPreview = false;
             _containedDragPreviewOwner = IntPtr.Zero;
-            AppLogger.Performance($"nested-drag durationMs={Stopwatch.GetElapsedTime(dragStarted).TotalMilliseconds:0} completed={completed} timedOut={timedOut}");
+            if (AppLogger.PerformanceTraceEnabled)
+                AppLogger.Performance($"nested-drag durationMs={Stopwatch.GetElapsedTime(dragStarted).TotalMilliseconds:0} completed={completed} timedOut={timedOut}");
         }
     }
 
@@ -5834,11 +5965,16 @@ public sealed partial class MainWindow : Window
 
     private void TrySetItemDragClockBoost(bool enabled)
     {
-        if (enabled && !_dragClockBoosted && NativeMethods.TrySetCompositorClockBoost(true)) _dragClockBoosted = true;
+        if (enabled && !_dragClockBoosted)
+        {
+            _dragClockBoostLease = NativeMethods.AcquireCompositorClockBoost();
+            _dragClockBoosted = _dragClockBoostLease.IsActive;
+        }
         else if (!enabled && _dragClockBoosted && !_dragRenderingSubscribed &&
             !_itemDragRenderingSubscribed && !_nativeItemMotionRenderingSubscribed)
         {
-            _ = NativeMethods.TrySetCompositorClockBoost(false);
+            _dragClockBoostLease?.Dispose();
+            _dragClockBoostLease = null;
             _dragClockBoosted = false;
         }
     }
@@ -5854,6 +5990,7 @@ public sealed partial class MainWindow : Window
 
     private void FinishShellDragVisualState(ItemReorderSession originalSession)
     {
+        StopDropScroll();
         StopItemDragBoundaryHook();
         if (ReferenceEquals(_itemReorderSession, originalSession))
         {
@@ -5887,14 +6024,13 @@ public sealed partial class MainWindow : Window
     {
         if (_draggedRelativeName is not null && _itemReorderSession is { NativeDragStarted: true } session)
         {
-            AutoScrollForDrag(e);
+            TrackDropScroll(e);
             UpdateInternalOleTarget(e, session);
             e.AcceptedOperation = InternalOleOperation();
             e.Handled = true;
         }
         else if (_dragHasLocalFile)
         {
-            AutoScrollForDrag(e);
             e.AcceptedOperation = OrganizerInteractionMath.SelectDropOperation(e.AllowedOperations);
             UpdateDockFileGap(e);
             if (e.AcceptedOperation != DataPackageOperation.None)
@@ -5908,6 +6044,7 @@ public sealed partial class MainWindow : Window
         _dragHasLocalFile = HasLocalFileDrop(e.DataView);
         UpdateDockFileGap(e);
         if (_draggedRelativeName is null || _itemReorderSession is not { NativeDragStarted: true } session) return;
+        TrackDropScroll(e);
         UpdateInternalOleTarget(e, session);
         e.AcceptedOperation = InternalOleOperation();
         e.Handled = true;
@@ -5915,6 +6052,12 @@ public sealed partial class MainWindow : Window
 
     private void ItemsGrid_DragLeave(object sender, DragEventArgs e)
     {
+        if (DropScrollRemainsAtMouseEdge())
+        {
+            e.Handled = true;
+            return;
+        }
+        StopDropScroll();
         if (_draggedRelativeName is null || _itemReorderSession is not { NativeDragStarted: true } session) return;
         session.LeaveInternalPreview();
         ResetGapTransitionState();
@@ -5925,31 +6068,22 @@ public sealed partial class MainWindow : Window
     private void UpdateInternalOleTarget(DragEventArgs e, ItemReorderSession session)
     {
         session.MarkInternalPreview();
-        UpdateOrganizerDragTarget(session, e.GetPosition(ItemsRepeater), _nativeDragCellWidth, _nativeDragCellHeight);
+        UpdateInternalOleTarget(session, e.GetPosition(ItemsRepeater));
+    }
+
+    private void UpdateInternalOleTarget(ItemReorderSession session, Point position)
+    {
+        int target = session.TargetIndex;
+        int revision = session.PreviewRevision;
+        UpdateOrganizerDragTarget(session, position, _nativeDragCellWidth, _nativeDragCellHeight);
+        if (session.TargetIndex == target && session.PreviewRevision == revision) return;
         _ = StartGapTransitionIfReady(session, Stopwatch.GetTimestamp());
         StartNativeItemMotionRendering();
     }
 
-    private void AutoScrollForDrag(DragEventArgs e)
-    {
-        if (ItemsScrollView.ScrollableHeight <= .5) return;
-        const double edge = 52;
-        const double step = 18;
-        Point point = e.GetPosition(ItemsScrollView);
-        double vertical = 0;
-        if (point.Y < edge) vertical = -step;
-        else if (point.Y > ItemsScrollView.ActualHeight - edge) vertical = step;
-        if (vertical < 0 && ItemsScrollView.VerticalOffset <= .5 ||
-            vertical > 0 && ItemsScrollView.VerticalOffset >= ItemsScrollView.ScrollableHeight - .5) return;
-        if (vertical != 0)
-        {
-            ItemsScrollView.ScrollBy(0, vertical,
-                new ScrollingScrollOptions(ScrollingAnimationMode.Disabled, ScrollingSnapPointsMode.Ignore));
-        }
-    }
-
     private async void ItemsGrid_Drop(object sender, DragEventArgs e)
     {
+        StopDropScroll();
         var deferral = e.GetDeferral();
         await IncomingDropOperation.RunAsync(deferral.Complete,
             HoldIncomingDrop, HoldExpansionModeInteraction,
@@ -5984,6 +6118,7 @@ public sealed partial class MainWindow : Window
         {
             StartHoverExpand(scrollToEnd: true);
         }
+        else if (_dragHasLocalFile) TrackDropScroll(e);
     }
 
     private DataPackageOperation InternalOleOperation() =>
@@ -5999,6 +6134,7 @@ public sealed partial class MainWindow : Window
             if (!DockFileDragEnded() && _dockGeometry.Contains(new Vector2((float)position.X, (float)position.Y))) return;
         }
         LeaveDockFileGap(e);
+        StopDropScroll();
         _dragHasLocalFile = false;
         _externalHoverTimer.Stop();
         _hoverExpandScrollToEnd = false;
@@ -6018,6 +6154,7 @@ public sealed partial class MainWindow : Window
         }
         if (_dragHasLocalFile)
         {
+            TrackDropScroll(e);
             e.AcceptedOperation = OrganizerInteractionMath.SelectDropOperation(e.AllowedOperations);
             UpdateDockFileGap(e);
             if (e.AcceptedOperation != DataPackageOperation.None)
@@ -6027,6 +6164,7 @@ public sealed partial class MainWindow : Window
 
     private async void WindowRoot_Drop(object sender, DragEventArgs e)
     {
+        StopDropScroll();
         var deferral = e.GetDeferral();
         await IncomingDropOperation.RunAsync(deferral.Complete,
             HoldIncomingDrop, HoldExpansionModeInteraction,
@@ -6104,7 +6242,6 @@ public sealed partial class MainWindow : Window
     internal void RefreshPerformanceSettings()
     {
         PerformanceTuning tuning = _host.State.GlobalSettings.PerformanceTuning;
-        _stationPointerTimer.Interval = TimeSpan.FromMilliseconds(tuning.PointerPollMilliseconds);
         _desktopRepairTimer.Interval = TimeSpan.FromMilliseconds(tuning.DesktopRepairMilliseconds);
 
         bool visible = _definition.PlacementMode == OrganizerPlacementMode.Station
@@ -6118,7 +6255,7 @@ public sealed partial class MainWindow : Window
             _expanded,
             _host.State.GlobalSettings.ExpandOnHover,
             _host.State.GlobalSettings.CollapseOnPointerLeave);
-        SetTimerRunning(_stationPointerTimer, pollPointer);
+        _host.SetOrganizerPointerPolling(this, pollPointer);
         if (!pollPointer)
         {
             _externalHoverTimer.Stop();
@@ -6126,8 +6263,8 @@ public sealed partial class MainWindow : Window
             ResetStationPointerDelay();
         }
 
-        bool repairDesktop = !_closing && !interactionDragActive && _desktopLayer is not null && !IsContained &&
-            (_definition.PlacementMode == OrganizerPlacementMode.Station ? _stationVisible : _runtimeVisible);
+        bool repairDesktop = !_closing && !interactionDragActive && !IsDock && !_expanded && !IsPermanentlyExpanded &&
+            _definition.PlacementMode != OrganizerPlacementMode.Station && _desktopLayer is not null && !IsContained && _runtimeVisible;
         SetTimerRunning(_desktopRepairTimer, repairDesktop);
 
         TimeSpan iconTransitionDuration = UseCustomAnimations ? TimeSpan.FromMilliseconds(120) : TimeSpan.Zero;
@@ -6163,12 +6300,17 @@ public sealed partial class MainWindow : Window
             interactionActive);
     }
 
-    private async void StationPointerTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    internal bool NeedsPointerWindowHit => _definition.PlacementMode != OrganizerPlacementMode.Station;
+
+    internal bool NeedsStationaryPointerTick => NeedsPointerWindowHit
+        ? _ordinaryOutsideSince != 0 || _externalHoverTimer.IsRunning
+        : _stationHotSince != 0 || _stationOutsideSince != 0 || _stationTransitionPending;
+
+    internal void PollOrganizerPointer(NativeMethods.POINT? pointer, IntPtr hit)
     {
-        if (_definition.PlacementMode != OrganizerPlacementMode.Station)
+        if (NeedsPointerWindowHit)
         {
-            bool pointerOverWindow = NativeMethods.GetCursorPos(out NativeMethods.POINT pointer) &&
-                IsPointerOverThisWindow(pointer);
+            bool pointerOverWindow = hit != IntPtr.Zero && IsPointerOverThisWindow(hit);
             if (!_expanded && !_animating && !_changingExpansionMode) _modeHoverGuard.ObservePointer(pointerOverWindow);
             if (!_closing && pointerOverWindow && ShouldStartIdleHoverExpand())
             {
@@ -6199,19 +6341,42 @@ public sealed partial class MainWindow : Window
             if (Stopwatch.GetElapsedTime(_ordinaryOutsideSince, ordinaryNow).TotalMilliseconds <
                 _host.State.GlobalSettings.PointerLeaveCollapseDelayMs) return;
             _ordinaryOutsideSince = 0;
-            await RunSafelyAsync(CollapseAsync, "指针离开收起失败");
+            _ = RunSafelyAsync(CollapseAsync, "指针离开收起失败");
             return;
         }
 
-        if (_definition.PlacementMode != OrganizerPlacementMode.Station || !_stationVisible || !_stationReady || _closing ||
-            _stationTransitionPending || !NativeMethods.GetCursorPos(out NativeMethods.POINT cursor))
+        if (!_stationVisible || !_stationReady || _closing ||
+            pointer is not { } cursor)
         {
             ResetStationPointerDelay();
             return;
         }
 
-        if (_animating || _host.TransferQueue.IsActive || _shellDragActive || _shellDropFinalizing ||
+        if (_host.TransferQueue.IsActive || _shellDragActive || _shellDropFinalizing ||
             _itemReorderSession is not null || _canvasResize is not null || _pressActive || _overlayOpenCount > 0)
+        {
+            ResetStationPointerDelay();
+            return;
+        }
+
+        if (_stationTransitionPending)
+        {
+            if (_stationPointerCollapseRequest == _transitionRequestVersion && _animating && !_expanded &&
+                _transitionProgress > 0 && !ReceivingDrop && _fileRenameEdit is null && !_organizerTitleEdit.IsBusy &&
+                TryGetLogicalWindowRect(out NativeMethods.RECT panel) && cursor.X >= panel.Left && cursor.X < panel.Right &&
+                cursor.Y >= panel.Top && cursor.Y < panel.Bottom)
+            {
+                IntPtr hoveredWindow = NativeMethods.WindowFromPoint(cursor);
+                if (hoveredWindow == IntPtr.Zero || !IsPointerOverThisWindow(hoveredWindow)) return;
+                // The returning pointer owns this reversal. The cancelled collapse no longer clears the new request.
+                _stationPointerCollapseRequest = null;
+                ResetStationPointerDelay();
+                _ = RunStationPointerExpandAsync("中转站折返展开失败");
+            }
+            return;
+        }
+
+        if (_animating)
         {
             ResetStationPointerDelay();
             return;
@@ -6227,7 +6392,7 @@ public sealed partial class MainWindow : Window
         if (!_expanded)
         {
             DisplayInfo display = _stationDisplay ??=
-                DisplayPlacementService.GetDisplay(_definition.Position?.MonitorDevice);
+                DisplayPlacementService.ResolveDisplay(_definition.Position, out _);
             if (!DisplayPlacementService.IsStationHotZone(
                     cursor,
                     display,
@@ -6242,10 +6407,8 @@ public sealed partial class MainWindow : Window
             if (Stopwatch.GetElapsedTime(_stationHotSince, now).TotalMilliseconds <
                 _host.State.GlobalSettings.StationHoverExpandDelayMs) return;
             _stationTransitionPending = true;
-            AppLogger.Performance($"station-expand-request id={OrganizerId} display={display.Device}");
             ResetStationPointerDelay();
-            try { await RunSafelyAsync(() => ExpandAsync(), "中转站悬停展开失败"); }
-            finally { _stationTransitionPending = false; }
+            _ = RunStationPointerExpandAsync("中转站悬停展开失败");
             return;
         }
 
@@ -6254,7 +6417,7 @@ public sealed partial class MainWindow : Window
             _stationOutsideSince = 0;
             return;
         }
-        DisplayInfo expandedDisplay = _stationDisplay ??= DisplayPlacementService.GetDisplay(_definition.Position?.MonitorDevice);
+        DisplayInfo expandedDisplay = _stationDisplay ??= DisplayPlacementService.ResolveDisplay(_definition.Position, out _);
         if (DisplayPlacementService.IsStationExpandedSafeRegion(
                 cursor,
                 expandedDisplay,
@@ -6270,9 +6433,29 @@ public sealed partial class MainWindow : Window
         if (Stopwatch.GetElapsedTime(_stationOutsideSince, now).TotalMilliseconds <
             _host.State.GlobalSettings.StationPointerLeaveCollapseDelayMs) return;
         _stationTransitionPending = true;
+        long collapseRequest = _transitionRequestVersion + 1;
+        _stationPointerCollapseRequest = collapseRequest;
         ResetStationPointerDelay();
-        try { await RunSafelyAsync(CollapseAsync, "中转站离开收起失败"); }
+        _ = RunStationPointerCollapseAsync(collapseRequest);
+    }
+
+    private async Task RunStationPointerExpandAsync(string errorContext)
+    {
+        try { await RunSafelyAsync(() => ExpandAsync(), errorContext); }
         finally { _stationTransitionPending = false; }
+    }
+
+    private async Task RunStationPointerCollapseAsync(long collapseRequest)
+    {
+        try { await RunSafelyAsync(CollapseAsync, "中转站离开收起失败"); }
+        finally
+        {
+            if (_stationPointerCollapseRequest == collapseRequest)
+            {
+                _stationPointerCollapseRequest = null;
+                _stationTransitionPending = false;
+            }
+        }
     }
 
     private void ResetStationPointerDelay()
@@ -6281,11 +6464,12 @@ public sealed partial class MainWindow : Window
         _stationOutsideSince = 0;
     }
 
-    private bool IsPointerOverThisWindow(NativeMethods.POINT pointer)
+    private bool IsPointerOverThisWindow(IntPtr hit)
     {
-        IntPtr hit = NativeMethods.WindowFromPoint(pointer);
         if (hit == _hwnd || NativeMethods.IsChild(_hwnd, hit)) return true;
-        return _canvasResizeEdgeWindows.Any(edge => hit == edge || NativeMethods.IsChild(edge, hit));
+        foreach (IntPtr edge in _canvasResizeEdgeWindows)
+            if (hit == edge || NativeMethods.IsChild(edge, hit)) return true;
+        return false;
     }
 
     private void ContextMenu_Opening(object? sender, object e)
@@ -6345,9 +6529,10 @@ public sealed partial class MainWindow : Window
         {
             _contextMenuActivated = false;
             // Closed can arrive inside the file picker's nested modal message loop.
-            // The add-item operation owns activation until its finally block.
-            _desktopLayer?.SetInputActivation(_addingItem);
+            // The file picker and keyboard action can keep ownership after the menu closes.
+            _desktopLayer?.SetInputActivation(_addingItem || _keyboardNavigation);
         }
+        _keyboardContextClosed?.TrySetResult();
         ResetStationPointerDelay();
     }
 
@@ -6506,7 +6691,9 @@ public sealed partial class MainWindow : Window
                     : outcome.Status is not (TransferStatus.Copied or TransferStatus.ShortcutCreated or TransferStatus.Cancelled)).ToArray();
                 if (warnings.Length == 0)
                 {
-                    if (outcomes.Any(outcome => outcome.Status == TransferStatus.Cancelled))
+                    if (IncomingDropOperation.DescribePartialCancellation(move, outcomes) is { } partialCancellation)
+                        ShowMessage(partialCancellation, InfoBarSeverity.Warning);
+                    else if (outcomes.Any(outcome => outcome.Status == TransferStatus.Cancelled))
                         _host.LogStatus("TuckPane", AppStrings.Get(move ? "MoveCancelled" : "CopyCancelled"));
                     else
                         _host.LogStatus("TuckPane", AppStrings.Format(
@@ -6537,6 +6724,12 @@ public sealed partial class MainWindow : Window
     private async void WindowRoot_KeyDown(object sender, KeyRoutedEventArgs e)
     {
         if (_organizerTitleEdit.IsBusy) return;
+        if (e.Key == VirtualKey.Escape && _keyboardNavigation)
+        {
+            e.Handled = true;
+            EndKeyboardNavigation(clearItemFocus: true);
+            return;
+        }
         if (e.Key == VirtualKey.Escape && _itemReorderSession is not null)
         {
             e.Handled = true;
@@ -6573,8 +6766,8 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            ItemsScrollView.ScrollTo(0, max,
-                new ScrollingScrollOptions(ScrollingAnimationMode.Disabled, ScrollingSnapPointsMode.Ignore));
+            StopSmoothScrollRendering();
+            _pendingWheelScroll = ItemsScrollView.ScrollTo(0, max, _immediateScrollOptions);
         }
     }
 
@@ -6600,18 +6793,16 @@ public sealed partial class MainWindow : Window
         ReconcileSmoothScrollBounds();
         if (!UseCustomAnimations)
         {
-            if (IsCompactList)
-                _compactListScrollState = _compactListScrollState with { CurrentOffset = _compactListScrollState.TargetOffset, Velocity = 0 };
-            else
-                _gridScrollState = _gridScrollState with { CurrentOffset = _gridScrollState.TargetOffset, Velocity = 0 };
-            double offset = IsCompactList ? _compactListScrollState.CurrentOffset : _gridScrollState.CurrentOffset;
-            ItemsScrollView.ScrollTo(0, offset,
-                new ScrollingScrollOptions(ScrollingAnimationMode.Disabled, ScrollingSnapPointsMode.Ignore));
+            StopSmoothScrollRendering();
+            ref SmoothScrollState state = ref (IsCompactList ? ref _compactListScrollState : ref _gridScrollState);
+            if (state.TargetOffset == state.CurrentOffset) return;
+            state = state with { CurrentOffset = state.TargetOffset, Velocity = 0 };
+            _pendingWheelScroll = ItemsScrollView.ScrollTo(0, state.CurrentOffset, _immediateScrollOptions);
             return;
         }
-        _smoothScrollLastFrame = Stopwatch.GetTimestamp();
         if (!_smoothScrollRenderingSubscribed)
         {
+            _smoothScrollLastFrame = Stopwatch.GetTimestamp();
             CompositionTarget.Rendering += SmoothScrollRendering;
             _smoothScrollRenderingSubscribed = true;
         }
@@ -6619,7 +6810,9 @@ public sealed partial class MainWindow : Window
 
     private void SyncSmoothScrollIdleOffset()
     {
-        if (_smoothScrollRenderingSubscribed) return;
+        // ScrollTo is asynchronous. New wheel packets accumulate against the latest
+        // requested offset until the ScrollView has applied it.
+        if (_smoothScrollRenderingSubscribed || _pendingWheelScroll >= 0) return;
         double max = Math.Max(0, ItemsScrollView.ScrollableHeight);
         double offset = Math.Clamp(
             double.IsFinite(ItemsScrollView.VerticalOffset) ? ItemsScrollView.VerticalOffset : 0,
@@ -6629,6 +6822,11 @@ public sealed partial class MainWindow : Window
             _compactListScrollState = _compactListScrollState with { CurrentOffset = offset, TargetOffset = offset };
         else
             _gridScrollState = _gridScrollState with { CurrentOffset = offset, TargetOffset = offset };
+    }
+
+    private void ItemsScrollView_ScrollCompleted(ScrollView sender, ScrollingScrollCompletedEventArgs args)
+    {
+        if (args.CorrelationId == _pendingWheelScroll) _pendingWheelScroll = -1;
     }
 
     private void SmoothScrollRendering(object? sender, object args)
@@ -6651,8 +6849,7 @@ public sealed partial class MainWindow : Window
         else
             _gridScrollState = OrganizerScrollMath.Step(_gridScrollState, seconds, max, reduceMotion);
         SmoothScrollState state = IsCompactList ? _compactListScrollState : _gridScrollState;
-        ItemsScrollView.ScrollTo(0, state.CurrentOffset,
-            new ScrollingScrollOptions(ScrollingAnimationMode.Disabled, ScrollingSnapPointsMode.Ignore));
+        ItemsScrollView.ScrollTo(0, state.CurrentOffset, _immediateScrollOptions);
         if (Math.Abs(state.CurrentOffset - state.TargetOffset) < .01 && Math.Abs(state.Velocity) < .01)
             StopSmoothScrollRendering();
     }
@@ -6730,6 +6927,12 @@ public sealed partial class MainWindow : Window
                 if (warnings.Length > 0)
                 {
                     ShowMessage(string.Join(" ", warnings.Select(outcome => $"{Path.GetFileName(outcome.SourcePath)}：{outcome.Message}")), InfoBarSeverity.Warning);
+                    return;
+                }
+
+                if (IncomingDropOperation.DescribePartialCancellation(move, outcomes) is { } partialCancellation)
+                {
+                    ShowMessage(partialCancellation, InfoBarSeverity.Warning);
                     return;
                 }
 
@@ -7017,7 +7220,7 @@ public sealed partial class MainWindow : Window
         try
         {
             _storage.EnsureCreated();
-            Process.Start(new ProcessStartInfo(_storage.ItemsRoot) { UseShellExecute = true });
+            using Process? _ = Process.Start(new ProcessStartInfo(_storage.ItemsRoot) { UseShellExecute = true });
         }
         catch (Exception ex)
         {
@@ -7028,38 +7231,148 @@ public sealed partial class MainWindow : Window
 
     private void ManageMenuItem_Click(object sender, RoutedEventArgs e) => _host.OpenConsole(_definition.Id);
 
+    internal void HandleDisplayTopologyChanged()
+    {
+        if (_closing || _hwnd == IntPtr.Zero || _pressActive || _widgetDragging || _animating ||
+            !HasInitializedPlacementBounds || _widgetGesture.IsCompleting || _resizeGesture.IsCompleting ||
+            _canvasResize is not null) return;
+        if (IsDock)
+        {
+            _dockRegionKey = null;
+            ApplyDockLayout();
+            return;
+        }
+        if (_definition.PlacementMode == OrganizerPlacementMode.Station)
+        {
+            DisplayInfo stationDisplay = DisplayPlacementService.ResolveDisplay(_definition.Position, out bool stationFallback);
+            _positionOnFallbackDisplay = stationFallback;
+            _stationDisplay = stationDisplay;
+            _compactBounds = DisplayPlacementService.CalculateStationAnchor(stationDisplay, _definition.DockEdge, _definition.Position);
+            if (_expanded && _stationVisible)
+            {
+                ApplyBounds(CalculateExpandedBounds(_compactBounds, stationDisplay), show: true);
+                UpdateSurfaceClips();
+            }
+            return;
+        }
+        if (IsContained) return;
+
+        DisplayInfo display = DisplayPlacementService.ResolveDisplay(_definition.Position, out bool isFallback);
+        _positionOnFallbackDisplay = isFallback;
+        int compactWidth = DipToPx(GetCompactWidthDip(), display.Scale);
+        int compactHeight = DipToPx(GetCompactHeightDip(), display.Scale);
+        NativeMethods.RECT restoredCompact = DisplayPlacementService.RestoreToDisplay(
+            _definition.Position,
+            display,
+            compactWidth,
+            compactHeight);
+        if (_definition.PlacementMode == OrganizerPlacementMode.Floating &&
+            _host.State.GlobalSettings.WindowAlignmentEnabled &&
+            TryGetCompactAlignmentInsets(restoredCompact, out WindowAlignmentInsets compactInsets))
+        {
+            restoredCompact = DisplayPlacementService.RestoreToDisplay(
+                _definition.Position,
+                display,
+                compactWidth,
+                compactHeight,
+                compactInsets);
+        }
+        _compactBounds = restoredCompact;
+
+        if (!_expanded)
+        {
+            if (_runtimeVisible)
+            {
+                ApplyBounds(_compactBounds, show: true);
+                UpdateSurfaceClips();
+                _desktopLayer?.Reattach();
+            }
+            return;
+        }
+
+        if (_runtimeVisible && ShouldRememberExpandedPosition() && _definition.ExpandedPosition is { } savedExpanded)
+        {
+            DisplayInfo expandedDisplay = DisplayPlacementService.ResolveDisplay(savedExpanded, out bool expandedFallback);
+            _expandedPositionOnFallbackDisplay = expandedFallback;
+            NativeMethods.RECT sizeReference = CalculateExpandedBounds(_compactBounds, expandedDisplay);
+            WindowAlignmentInsets? expandedInsets =
+                TryGetLogicalWindowRect(out NativeMethods.RECT currentExpanded) &&
+                TryGetVisibleAlignmentFrame(ExpandedPanel, out NativeMethods.RECT visibleFrame)
+                    ? WindowAlignmentInsets.From(currentExpanded, visibleFrame)
+                    : null;
+            NativeMethods.RECT restoredExpanded = DisplayPlacementService.RestoreToDisplay(
+                savedExpanded,
+                expandedDisplay,
+                sizeReference.Width,
+                sizeReference.Height,
+                expandedInsets);
+            ApplyBounds(restoredExpanded, show: true);
+            UpdateSurfaceClips();
+        }
+    }
+
+    internal void HandleTaskbarRecreated()
+    {
+        if (_closing || _hwnd == IntPtr.Zero || IsContained) return;
+        _desktopLayer?.Reattach();
+    }
+
     private void DesktopRepairTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
     {
         if (!_expanded && !_animating && !_pressActive)
         {
             if (_definition.PlacementMode == OrganizerPlacementMode.Station)
             {
-                DisplayInfo display = DisplayPlacementService.GetDisplay(_definition.Position?.MonitorDevice);
+                DisplayInfo display = DisplayPlacementService.ResolveDisplay(_definition.Position, out bool isFallback);
+                _positionOnFallbackDisplay = isFallback;
                 _stationDisplay = display;
                 NativeMethods.RECT anchor = DisplayPlacementService.CalculateStationAnchor(display, _definition.DockEdge, _definition.Position);
-                WidgetPosition position = DisplayPlacementService.Capture(anchor);
-                if (!RectsEqual(anchor, _compactBounds) || !PositionsEqual(_definition.Position, position))
+                if (!RectsEqual(anchor, _compactBounds))
                 {
                     _compactBounds = anchor;
-                    _definition.Position = position;
-                    _ = SaveStateAsync();
                 }
-                _appWindow?.Hide();
+                if (!isFallback)
+                {
+                    WidgetPosition position = DisplayPlacementService.Capture(anchor);
+                    if (!PositionsEqual(_definition.Position, position))
+                    {
+                        _definition.Position = position;
+                        _ = SaveStateAsync();
+                    }
+                }
+                if (NativeMethods.IsWindowVisible(_hwnd)) _appWindow?.Hide();
+                return;
+            }
+            if (_positionOnFallbackDisplay)
+            {
+                // Preserve saved coordinates while the original physical monitor is offline.
+                _desktopLayer?.Reattach();
                 return;
             }
             if (_definition.PlacementMode == OrganizerPlacementMode.Positioned)
             {
-                DesktopGridPlacement? placement = _host.FindCurrentPositionedPlacement(_definition.Id, _compactBounds);
-                if (placement is not null && !RectsEqual(placement.Bounds, _compactBounds))
+                _ = DisplayPlacementService.ResolveDisplay(_definition.Position, out bool positionedFallback);
+                if (positionedFallback)
                 {
-                    MoveToPositionedPlacement(placement.Bounds, placement.CompactScale);
-                    _definition.Position = DisplayPlacementService.Capture(_compactBounds, _hwnd);
-                    _ = SaveStateAsync();
+                    _positionOnFallbackDisplay = true;
+                    _desktopLayer?.Reattach();
+                    return;
+                }
+                if (!_positionedRepairInFlight)
+                {
+                    _ = RepairPositionedOffUiThreadAsync();
                 }
             }
             else
             {
-                NativeMethods.RECT work = DisplayPlacementService.ForBounds(_compactBounds).Work;
+                DisplayInfo display = DisplayPlacementService.ResolveDisplay(_definition.Position, out bool isFallback);
+                if (isFallback)
+                {
+                    _positionOnFallbackDisplay = true;
+                    _desktopLayer?.Reattach();
+                    return;
+                }
+                NativeMethods.RECT work = display.Work;
                 bool hasVisibleEdgePosition = _compactBounds.Left < work.Left || _compactBounds.Top < work.Top ||
                     _compactBounds.Right > work.Right || _compactBounds.Bottom > work.Bottom;
                 WindowAlignmentInsets alignmentInsets = default;
@@ -7081,20 +7394,77 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private async Task RepairPositionedOffUiThreadAsync()
+    {
+        _positionedRepairInFlight = true;
+        try
+        {
+            NativeMethods.RECT snapshotBounds = _compactBounds;
+            DesktopGridPlacement? placement = await _host.FindCurrentPositionedPlacementAsync(_definition.Id, snapshotBounds);
+            if (_closing || _expanded || _animating || _pressActive || _widgetDragging ||
+                _positionOnFallbackDisplay || _definition.PlacementMode != OrganizerPlacementMode.Positioned)
+            {
+                return;
+            }
+            if (placement is not null && RectsEqual(snapshotBounds, _compactBounds) && !RectsEqual(placement.Bounds, _compactBounds))
+            {
+                MoveToPositionedPlacement(placement.Bounds, placement.CompactScale);
+                _definition.Position = DisplayPlacementService.Capture(_compactBounds, _hwnd);
+                _ = SaveStateAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("后台修复定位收纳窗网格位置失败。", ex);
+        }
+        finally
+        {
+            _positionedRepairInFlight = false;
+        }
+    }
+
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
         _host.EndOrganizerDragHover(this);
+        StopDropScroll();
+        Activated -= MainWindow_Activated;
         Activated -= OrganizerTitleWindow_Activated;
+        Closed -= MainWindow_Closed;
+        if (_appWindow is not null)
+        {
+            _appWindow.Changed -= MainAppWindow_Changed;
+            _appWindow.Closing -= MainAppWindow_Closing;
+        }
+        CompactThumbnailHost.SizeChanged -= SurfaceHost_SizeChanged;
+        ExpandedPanel.SizeChanged -= SurfaceHost_SizeChanged;
+        ExpandedPanel.LayoutUpdated -= ExpandedPanel_LayoutUpdated;
+        WindowRoot.SizeChanged -= SurfaceHost_SizeChanged;
+        WindowRoot.Loaded -= WindowRoot_Loaded;
+        if (_subscribedXamlRoot is not null)
+        {
+            _subscribedXamlRoot.Changed -= WindowRootXamlRoot_Changed;
+            _subscribedXamlRoot = null;
+        }
+        ExpandedView.RemoveHandler(UIElement.PointerPressedEvent, _expandedPointerPressedHandler);
+        ExpandedView.RemoveHandler(UIElement.PointerMovedEvent, _expandedPointerMovedHandler);
+        ExpandedView.RemoveHandler(UIElement.PointerReleasedEvent, _expandedPointerReleasedHandler);
+        ExpandedView.RemoveHandler(UIElement.PointerCanceledEvent, _expandedPointerCanceledHandler);
+        ExpandedView.RemoveHandler(UIElement.PointerCaptureLostEvent, _expandedPointerCaptureLostHandler);
+        ExpandedView.RemoveHandler(UIElement.PointerWheelChangedEvent, _expandedPointerWheelChangedHandler);
+        WindowRoot.RemoveHandler(UIElement.PointerPressedEvent, _rootPointerPressedHandler);
+        WindowRoot.PointerEntered -= WindowRoot_PointerEntered;
+        WindowRoot.PointerExited -= WindowRoot_PointerExited;
         _compactClicks.Reset();
         DisposeHoverWave();
         try
         {
-            _compactBackdrop.DetachAndClose();
+            if (_compactBackdropAttached) _compactBackdrop.DetachAndClose();
             _expandedBackdrop.DetachAndClose();
         }
         catch (Exception ex) { AppLogger.Error("Organizer backdrop close failed.", ex); }
         _animationTrace?.Finish("window-closed");
         _closing = true;
+        EndKeyboardNavigation();
         CancelFileRename();
         ClearIncomingDockGap(refresh: false);
         _host.RefreshDockRunningSubscription();
@@ -7119,14 +7489,14 @@ public sealed partial class MainWindow : Window
         StopNativeItemMotionRendering(snapToTargets: true);
         _desktopRepairTimer.Stop();
         _watcherDebounceTimer.Stop();
-        _catalogRefreshCancellation?.Cancel();
-        _catalogRefreshCancellation?.Dispose();
-        _catalogRefreshCancellation = null;
+        _watcherCooldownTimer.Stop();
+        StopStoragePathRetryTimer();
         _shellPreparationCancellation?.Cancel();
+        _shellPreparationCancellation = null;
         _interactionSaveTimer.Stop();
-        _canvasResizeInputTimer.Stop();
+        ItemsScrollView.ScrollCompleted -= ItemsScrollView_ScrollCompleted;
         StopSmoothScrollRendering();
-        _stationPointerTimer.Stop();
+        _host.SetOrganizerPointerPolling(this, false);
         _externalHoverTimer.Stop();
         _longPressTimer.Stop();
         StopCanvasResizeRendering();
@@ -7145,6 +7515,7 @@ public sealed partial class MainWindow : Window
         _windowAlignmentGuide = null;
         _outsideClickHook?.Dispose();
         _watcherRecovery.Dispose();
+        _storagePathWatcher?.Dispose();
         _watcher?.Dispose();
         _watcher = null;
         foreach (IntPtr edgeWindow in _canvasResizeEdgeWindows)
@@ -7392,7 +7763,7 @@ public sealed partial class MainWindow : Window
         item.Kind is WidgetItemKind.Note or WidgetItemKind.PortableNote or WidgetItemKind.PortableTodo;
 
     private BitmapImage GetDocumentIcon(WidgetItem item) =>
-        item.Kind == WidgetItemKind.PortableTodo ? _todoIcon : _noteIcon;
+        item.Kind == WidgetItemKind.PortableTodo ? _host.TodoIcon : _host.NoteIcon;
 
     internal async Task<bool> ImportFromPeerAsync(string path)
     {
@@ -7421,7 +7792,12 @@ public sealed partial class MainWindow : Window
 
     internal void SetVisible(bool visible)
     {
-        if (!visible) _compactClicks.Reset();
+        if (!visible)
+        {
+            EndKeyboardNavigation();
+            _compactClicks.Reset();
+            StopDropScroll();
+        }
         if (IsDock && _appWindow is not null)
         {
             _runtimeVisible = visible;
@@ -7469,7 +7845,22 @@ public sealed partial class MainWindow : Window
                 _ = RunSafelyAsync(ApplyExpansionModeAsync, "恢复窗口展开模式失败");
                 return;
             }
-            if (IsPermanentlyExpanded && _expanded && TryGetLogicalWindowRect(out NativeMethods.RECT current))
+            if (_expanded && ShouldRememberExpandedPosition() && _definition.ExpandedPosition is { } rememberedExpanded)
+            {
+                DisplayInfo expandedDisplay = DisplayPlacementService.ResolveDisplay(rememberedExpanded, out bool expandedFallback);
+                _expandedPositionOnFallbackDisplay = expandedFallback;
+                NativeMethods.RECT sizeRef = TryGetLogicalWindowRect(out NativeMethods.RECT currentRect) &&
+                    currentRect.Width > 0 && currentRect.Height > 0
+                    ? currentRect
+                    : CalculateExpandedBounds(_compactBounds, expandedDisplay);
+                WindowAlignmentInsets? expandedInsets =
+                    TryGetVisibleAlignmentFrame(ExpandedPanel, out NativeMethods.RECT visibleFrame)
+                        ? WindowAlignmentInsets.From(sizeRef, visibleFrame)
+                        : null;
+                ApplyBounds(DisplayPlacementService.RestoreToDisplay(
+                    rememberedExpanded, expandedDisplay, sizeRef.Width, sizeRef.Height, expandedInsets), show: true);
+            }
+            else if (IsPermanentlyExpanded && _expanded && TryGetLogicalWindowRect(out NativeMethods.RECT current))
                 ApplyBounds(current, show: true);
             else ApplyBounds(_expanded ? CalculateExpandedBounds(_compactBounds) : _compactBounds, show: true);
             if (IsPermanentlyExpanded && !_expanded) _ = RunSafelyAsync(ExpandAsyncForMode, "恢复展开模式失败");
@@ -7550,11 +7941,28 @@ public sealed partial class MainWindow : Window
         ShowCompactPlacement(_compactBounds);
     }
 
+    internal void FinishResizeForExit(bool saveAsync = true)
+    {
+        if (_canvasResize is not null) StopCanvasResizeForHide(saveAsync);
+    }
+
+    internal bool SuspendInteractionSaveForExit()
+    {
+        if (!_interactionSaveTimer.IsRunning) return false;
+        _interactionSaveTimer.Stop();
+        return true;
+    }
+
+    internal void RestoreInteractionSaveAfterExitFailure()
+    {
+        if (!_closing && !_interactionSaveTimer.IsRunning) _interactionSaveTimer.Start();
+    }
+
     internal void ClosePermanently()
     {
         _host.EndOrganizerDragHover(this);
         _compactClicks.Reset();
-        _compactBackdrop.DetachAndClose();
+        if (_compactBackdropAttached) _compactBackdrop.DetachAndClose();
         _expandedBackdrop.DetachAndClose();
         _closing = true;
         CancelFileRename();
@@ -7628,7 +8036,7 @@ public sealed partial class MainWindow : Window
             ConfigureItemsLayout();
         }
         if ((changes & OrganizerVisualChange.PlacementMode) != 0) RefreshPerformanceSettings();
-        if (IsPermanentlyExpanded && _expanded && changesExpandedGeometry) CaptureExpandedPosition();
+        if (IsPermanentlyExpanded && _expanded && changesExpandedGeometry) CaptureExpandedPosition(userInitiated: false);
     }
 
     internal void RecreateStorage()
@@ -7642,19 +8050,22 @@ public sealed partial class MainWindow : Window
     {
         _animationTrace?.Metrics.RecordWork(AnimationTraceWork.ThemeApplication);
         ThemeValues theme = _host.State.GlobalSettings.GetTheme(OrganizerKinds.ThemeFor(_definition.PlacementMode));
-        bool highContrast = _glassHighContrast = _accessibilitySettings.HighContrast;
+        bool highContrast = _accessibilitySettings.HighContrast;
+        var contrastText = highContrast ? _uiSettings.UIElementColor(UIElementType.WindowText) : default;
+        var captionBrush = (SolidColorBrush)WindowRoot.Resources["OrganizerCaptionBrush"];
+        var captionColor = highContrast ? _uiSettings.UIElementColor(UIElementType.Window) :
+            ColorHelper.FromArgb(170, 23, 34, 42);
+        if (captionBrush.Color != captionColor) captionBrush.Color = captionColor;
         if (highContrast)
         {
-            var background = _uiSettings.UIElementColor(UIElementType.Window);
-            _glassContrastText = _uiSettings.UIElementColor(UIElementType.WindowText);
-            uint argb = 0xff000000u | (uint)background.R << 16 | (uint)background.G << 8 | background.B;
+            uint argb = 0xff000000u | (uint)captionColor.R << 16 | (uint)captionColor.G << 8 | captionColor.B;
             // This is a rendering override. FullyTransparent still takes precedence for the Dock.
             theme = theme with { ColorArgb = argb, SolidColorMode = true, SolidOpacity = 1 };
         }
         bool dark = ThemePalette.IsDark(theme);
         WindowRoot.RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light;
         if (_dockDotBrush is not null)
-            _dockDotBrush.Color = highContrast ? _glassContrastText : dark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
+            _dockDotBrush.Color = highContrast ? contrastText : dark ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black;
         bool useEffects = _uiSettings.AdvancedEffectsEnabled && !highContrast;
         _compactBackdrop.SetTheme(theme, useEffects);
         _expandedBackdrop.SetTheme(theme, useEffects);
@@ -7664,12 +8075,14 @@ public sealed partial class MainWindow : Window
         _expandedEdgeSurface.SetTheme(theme, useEffects);
         _compactEdgeSurface.SetEnabled(_host.State.GlobalSettings.EdgeGlowEnabled && !highContrast);
         _expandedEdgeSurface.SetEnabled(_host.State.GlobalSettings.EdgeGlowEnabled && !highContrast);
-        var foregroundColor = highContrast ? _glassContrastText : ThemePalette.ForegroundColor(theme);
+        var foregroundColor = highContrast ? contrastText : ThemePalette.ForegroundColor(theme);
         var foreground = new SolidColorBrush(foregroundColor);
         DockEmptyAddIcon.Foreground = foreground;
-        SolidColorBrush organizerText = CreateOrganizerTextBrush();
-        CompactNameText.Foreground = organizerText;
-        ExpandedNameText.Foreground = organizerText;
+        var textColor = highContrast ? contrastText :
+            ThemePalette.ResolveOrganizerTextColor(_host.State.GlobalSettings.OrganizerTextColor, theme);
+        if (_organizerTextBrush.Color != textColor) _organizerTextBrush.Color = textColor;
+        CompactNameText.Foreground = _organizerTextBrush;
+        ExpandedNameText.Foreground = _organizerTextBrush;
         _hoveredItemBrush.Color = ColorHelper.FromArgb(22, foregroundColor.R, foregroundColor.G, foregroundColor.B);
         _pressedItemBrush.Color = ColorHelper.FromArgb(38, foregroundColor.R, foregroundColor.G, foregroundColor.B);
         _collapseHoverBrush.Color = ColorHelper.FromArgb(26, foregroundColor.R, foregroundColor.G, foregroundColor.B);
@@ -7680,34 +8093,23 @@ public sealed partial class MainWindow : Window
         CompactWarningIcon.Foreground = new SolidColorBrush(highContrast
             ? _uiSettings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Background)
             : ColorHelper.FromArgb(255, 255, 200, 87));
+        ExpandedStorageWarning.Background = CompactWarningBadge.Background;
+        ExpandedStorageWarningIcon.Foreground = CompactWarningIcon.Foreground;
         CollapseDash.Background = foreground;
         RefreshCollapseIndicator();
         CollapseButtonSurface.Background = CollapseButton.IsPointerOver ? _collapseHoverBrush : _transparentItemBrush;
-        UpdateRealizedItems();
-        VisitTextBlocks(WindowRoot);
-    }
-
-    private SolidColorBrush CreateOrganizerTextBrush()
-    {
-        if (_glassHighContrast) return new(_glassContrastText);
-        ThemeValues theme = _host.State.GlobalSettings.GetTheme(OrganizerKinds.ThemeFor(_definition.PlacementMode));
-        return new(ThemePalette.ResolveOrganizerTextColor(
-            _host.State.GlobalSettings.OrganizerTextColor,
-            theme));
-    }
-
-    private void VisitTextBlocks(DependencyObject root)
-    {
-        int count = VisualTreeHelper.GetChildrenCount(root);
-        for (int index = 0; index < count; index++)
+        bool previewEdgeGlow = _host.State.GlobalSettings.EdgeGlowEnabled;
+        if (_lastPreviewEdgeGlow != previewEdgeGlow)
         {
-            DependencyObject child = VisualTreeHelper.GetChild(root, index);
-            if (child is TextBlock text && text.Name == "ItemNameText") text.Foreground = CreateOrganizerTextBrush();
-            VisitTextBlocks(child);
+            _lastPreviewEdgeGlow = previewEdgeGlow;
+            UpdateRealizedItems();
         }
     }
 
-    private void Host_ThemeChanged(object? sender, EventArgs e) => ApplyTheme();
+    private void Host_ThemeChanged(ThemeTarget? target)
+    {
+        if (target is null || target == OrganizerKinds.ThemeFor(_definition.PlacementMode)) ApplyTheme();
+    }
 
     internal void MoveToPositionedPlacement(NativeMethods.RECT bounds, double runtimeScale)
     {
@@ -7732,7 +8134,6 @@ public sealed partial class MainWindow : Window
         UpdateOrganizerName();
         _transitionCancellation?.Cancel();
         _outsideClickHook?.Stop();
-        _canvasResizeInputTimer.Stop();
         UpdateCanvasResizeEdgeWindows(show: false);
         _expanded = false;
         _animating = false;
@@ -7764,10 +8165,10 @@ public sealed partial class MainWindow : Window
             return;
         }
         ApplyExpandedContentInset();
+        EnsureCompactBackdropAttached();
         UpdateOrganizerName();
         _transitionCancellation?.Cancel();
         _outsideClickHook?.Stop();
-        _canvasResizeInputTimer.Stop();
         UpdateCanvasResizeEdgeWindows(show: false);
         _expanded = false;
         _animating = false;
@@ -7810,6 +8211,7 @@ public sealed partial class MainWindow : Window
         double scale = runtimeScale ?? (_definition.PlacementMode == OrganizerPlacementMode.Positioned
             ? _appliedCompactScale
             : _definition.CompactScale);
+        double previousScale = _appliedCompactScale > 0 ? _appliedCompactScale : scale;
         double compactNameScale = _host.State.GlobalSettings.ResolveCompactNameScale(_definition.PlacementMode);
         _appliedCompactScale = scale;
         CompactView.Width = GetCompactWidthDip();
@@ -7818,9 +8220,9 @@ public sealed partial class MainWindow : Window
         CompactTile.Height = 39 * scale;
         UpdateCompactThumbnailMetrics();
         UpdateCompactPreviewItemScale();
-        CompactNameText.MaxWidth = positioned
-            ? Math.Max(1, CompactView.Width)
-            : 72 * scale * compactNameScale;
+        double captionWidth = CompactView.Width - 12;
+        CompactNameText.MaxWidth = Math.Max(1, positioned ? captionWidth :
+            Math.Min(captionWidth, 72 * scale * compactNameScale));
         CompactNameText.FontSize = positioned
             ? 13 * compactNameScale
             : 13 * scale * compactNameScale;
@@ -7830,27 +8232,39 @@ public sealed partial class MainWindow : Window
             ? Math.Max(1, CompactView.Height - 39 * scale - 4)
             : 23 * scale * compactNameScale);
 
-        if (_hwnd != IntPtr.Zero)
+        if (_hwnd != IntPtr.Zero && HasInitializedPlacementBounds)
         {
             if (_definition.PlacementMode == OrganizerPlacementMode.Station)
             {
-                DisplayInfo stationDisplay = DisplayPlacementService.GetDisplay(_definition.Position?.MonitorDevice);
+                DisplayInfo stationDisplay = DisplayPlacementService.ResolveDisplay(_definition.Position, out _);
                 _compactBounds = DisplayPlacementService.CalculateStationAnchor(stationDisplay, _definition.DockEdge, _definition.Position);
-                if (repositionWindow) _appWindow?.Hide();
+                if (repositionWindow && NativeMethods.IsWindowVisible(_hwnd)) _appWindow?.Hide();
                 UpdateSurfaceClips();
                 return;
             }
+            NativeMethods.RECT previousBounds = _compactBounds;
             DisplayInfo display = DisplayPlacementService.ForBounds(_compactBounds);
             int width = DipToPx(GetCompactWidthDip(), display.Scale);
             int height = DipToPx(GetCompactHeightDip(), display.Scale);
             int iconCenterX = _compactBounds.Left + _compactBounds.Width / 2;
-            int iconCenterY = _compactBounds.Top + DipToPx(19.5 * _appliedCompactScale, display.Scale);
+            int iconCenterY = _compactBounds.Top + DipToPx(19.5 * previousScale, display.Scale);
             _compactBounds.Left = iconCenterX - width / 2;
             _compactBounds.Top = iconCenterY - DipToPx(19.5 * scale, display.Scale);
             _compactBounds.Right = _compactBounds.Left + width;
             _compactBounds.Bottom = _compactBounds.Top + height;
             _compactBounds = DisplayPlacementService.Clamp(_compactBounds, display.Work);
-            if (repositionWindow && !IsContained) ApplyBounds(_compactBounds, show: true);
+            if (repositionWindow && !IsContained)
+            {
+                ApplyBounds(_compactBounds, show: true);
+                if (!_positionOnFallbackDisplay && !IsDock &&
+                    _definition.PlacementMode == OrganizerPlacementMode.Floating &&
+                    !RectsEqual(previousBounds, _compactBounds))
+                {
+                    _definition.Position = DisplayPlacementService.Capture(_compactBounds, _hwnd);
+                    _interactionSaveTimer.Stop();
+                    _interactionSaveTimer.Start();
+                }
+            }
         }
         UpdateSurfaceClips();
     }
@@ -7960,7 +8374,9 @@ public sealed partial class MainWindow : Window
         first.Left == second.Left && first.Top == second.Top && first.Right == second.Right && first.Bottom == second.Bottom;
 
     private static bool PositionsEqual(WidgetPosition? first, WidgetPosition second) =>
-        first is not null && string.Equals(first.MonitorDevice, second.MonitorDevice, StringComparison.OrdinalIgnoreCase) &&
+        first is not null &&
+        string.Equals(first.MonitorDevice, second.MonitorDevice, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(first.MonitorId ?? string.Empty, second.MonitorId ?? string.Empty, StringComparison.OrdinalIgnoreCase) &&
         Math.Abs(first.XDip - second.XDip) < .01 && Math.Abs(first.YDip - second.YDip) < .01 &&
         Math.Abs(first.SavedWorkAreaWidthDip - second.SavedWorkAreaWidthDip) < .01 &&
         Math.Abs(first.SavedWorkAreaHeightDip - second.SavedWorkAreaHeightDip) < .01;
@@ -7976,18 +8392,78 @@ public sealed partial class MainWindow : Window
         CompactThumbnailHost.Width = CompactThumbnailHost.Height = 39 * _appliedCompactScale;
     }
 
+    private bool NeedsCompactSurface => !IsDock && _definition.PlacementMode != OrganizerPlacementMode.Station && !IsContained;
+
+    private void EnsureCompactBackdropAttached()
+    {
+        if (_compactBackdropAttached || _closing) return;
+        _compactBackdropAttached = true;
+        _compactBackdrop.Attach(CompactSurfaceHost);
+    }
+
+    private void SurfaceHost_SizeChanged(object sender, SizeChangedEventArgs e) => QueueUpdateSurfaceClips();
+
+    private void ExpandedPanel_LayoutUpdated(object? sender, object e)
+    {
+        if (_expanded && !_animating && !IsDock && _definition.PlacementMode != OrganizerPlacementMode.Station)
+        {
+            RefreshCanvasResizeLayout();
+        }
+    }
+
+    private void WindowRoot_Loaded(object sender, RoutedEventArgs e)
+    {
+        XamlRoot? next = WindowRoot.XamlRoot;
+        if (!ReferenceEquals(_subscribedXamlRoot, next))
+        {
+            if (_subscribedXamlRoot is not null) _subscribedXamlRoot.Changed -= WindowRootXamlRoot_Changed;
+            _subscribedXamlRoot = next;
+            if (_subscribedXamlRoot is not null) _subscribedXamlRoot.Changed += WindowRootXamlRoot_Changed;
+        }
+        UpdateSurfaceClips();
+    }
+
+    private void WindowRootXamlRoot_Changed(XamlRoot sender, XamlRootChangedEventArgs args) => QueueUpdateSurfaceClips();
+
+    private void QueueUpdateSurfaceClips()
+    {
+        if (_surfaceClipsQueued || _closing || !WindowRoot.IsLoaded) return;
+        _surfaceClipsQueued = true;
+        if (!DispatcherQueue.TryEnqueue(() =>
+            {
+                _surfaceClipsQueued = false;
+                if (!_closing) UpdateSurfaceClips();
+            }))
+        {
+            _surfaceClipsQueued = false;
+        }
+    }
+
     private void UpdateSurfaceClips()
     {
         if (!WindowRoot.IsLoaded) return;
+        _lastAnimatedCornerRadius = double.NaN;
         RefreshCanvasResizeLayout();
         _hoverGeometryDirty = true;
         _animationTrace?.Metrics.RecordWork(AnimationTraceWork.SurfaceGeometry);
-        RoundedSurfaceGeometry compactGeometry = RoundedSurfaceGeometry.Create(
-            CompactThumbnailHost.ActualWidth, CompactThumbnailHost.ActualHeight,
-            CompactCornerRadiusDip * _appliedCompactScale, WindowRoot.XamlRoot?.RasterizationScale ?? 1);
-        double compactRadius = compactGeometry.Radius;
         double expandedRadius = IsDock ? CurrentDockCornerRadius : SnapDip(ExpandedCornerRadiusDip);
-        _compactBackdrop.SetRoundedGeometry(compactGeometry);
+        if (_compactBackdropAttached)
+        {
+            RoundedSurfaceGeometry compactGeometry = RoundedSurfaceGeometry.Create(
+                CompactThumbnailHost.ActualWidth, CompactThumbnailHost.ActualHeight,
+                CompactCornerRadiusDip * _appliedCompactScale, WindowRoot.XamlRoot?.RasterizationScale ?? 1);
+            double compactRadius = compactGeometry.Radius;
+            _compactBackdrop.SetRoundedGeometry(compactGeometry);
+            _compactSurface.SetCornerRadius(compactRadius);
+            _compactEdgeSurface.SetCornerRadius(compactRadius);
+            Visual compactBackdropVisual = ElementCompositionPreview.GetElementVisual(CompactSurfaceHost);
+            Visual compactContentVisual = ElementCompositionPreview.GetElementVisual(CompactIconPresenter);
+            compactBackdropVisual.BorderMode = CompositionBorderMode.Soft;
+            compactContentVisual.BorderMode = CompositionBorderMode.Soft;
+            _compactClip ??= compactContentVisual.Compositor.CreateRectangleClip();
+            ApplyPixelAlignedClip(_compactClip, CompactThumbnailHost, compactRadius);
+            compactContentVisual.Clip = _compactClip;
+        }
         if (IsDock)
         {
             // A single arranged body owns every visible edge; the animation gutter
@@ -8005,21 +8481,12 @@ public sealed partial class MainWindow : Window
             _expandedSurface.SetCornerRadius(expandedRadius);
             _expandedEdgeSurface.SetCornerRadius(expandedRadius);
         }
-        _compactSurface.SetCornerRadius(compactRadius);
-        _compactEdgeSurface.SetCornerRadius(compactRadius);
-        Visual compactBackdropVisual = ElementCompositionPreview.GetElementVisual(CompactSurfaceHost);
         Visual expandedBackdropVisual = ElementCompositionPreview.GetElementVisual(ExpandedSurfaceHost);
-        Visual compactContentVisual = ElementCompositionPreview.GetElementVisual(CompactIconPresenter);
         Visual expandedContentVisual = ElementCompositionPreview.GetElementVisual(ExpandedContentLayer);
-        compactBackdropVisual.BorderMode = CompositionBorderMode.Soft;
         expandedBackdropVisual.BorderMode = CompositionBorderMode.Soft;
-        compactContentVisual.BorderMode = CompositionBorderMode.Soft;
         expandedContentVisual.BorderMode = CompositionBorderMode.Soft;
-        _compactClip ??= compactContentVisual.Compositor.CreateRectangleClip();
         _expandedClip ??= expandedContentVisual.Compositor.CreateRectangleClip();
-        ApplyPixelAlignedClip(_compactClip, CompactThumbnailHost, compactRadius);
         ApplyPixelAlignedClip(_expandedClip, ExpandedContentLayer, expandedRadius);
-        compactContentVisual.Clip = _compactClip;
         expandedContentVisual.Clip = IsDock ? null : _expandedClip;
         if (IsDock) UpdateDockInputRegion();
     }
@@ -8031,14 +8498,16 @@ public sealed partial class MainWindow : Window
     {
         if (_expandedClip is null) UpdateSurfaceClips();
         if (_expandedClip is null) return;
-        _animationTrace?.Metrics.RecordWork(AnimationTraceWork.AnimatedCorner);
         double radius = CompactCornerRadiusDip * _appliedCompactScale +
             (ExpandedCornerRadiusDip - CompactCornerRadiusDip * _appliedCompactScale) * progress;
         double snappedRadius = SnapDip(radius);
+        if (_lastAnimatedCornerRadius == snappedRadius) return;
+        _animationTrace?.Metrics.RecordWork(AnimationTraceWork.AnimatedCorner);
         SetClipRadius(_expandedClip, snappedRadius);
         ExpandedSurfaceHost.CornerRadius = new CornerRadius(snappedRadius);
         _expandedSurface.SetCornerRadius(snappedRadius);
         _expandedEdgeSurface.SetCornerRadius(snappedRadius);
+        _lastAnimatedCornerRadius = snappedRadius;
     }
 
     private void ApplyPixelAlignedClip(RectangleClip clip, FrameworkElement element, double radius)

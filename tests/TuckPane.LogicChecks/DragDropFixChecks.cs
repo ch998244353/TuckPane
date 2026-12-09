@@ -123,11 +123,15 @@ internal static class DragDropFixChecks
                 Method(incoming, "private void StartDockIncomingGuard(").Contains("if (DockFileDragEnded()) ClearIncomingDockGap(_dockFileDragOwner);"),
                 "Cancelled file drags must clear the preview and stop its cancellation guard.");
             string main = Source("MainWindow.xaml.cs");
-            string catalog = Method(main, "private async Task RefreshCatalogCoreAsync(");
-            int pending = catalog.IndexOf("if (_dockIncomingGap is not null)", StringComparison.Ordinal);
+            string catalog = Method(main, "private async Task<bool> RefreshCatalogCoreAsync(");
+            int gateStart = main.IndexOf("private bool IsCatalogRefreshBlocked()", StringComparison.Ordinal);
+            int gateEnd = main.IndexOf("private Task StartCatalogRefreshIfReady()", gateStart, StringComparison.Ordinal);
+            string gate = main[gateStart..gateEnd];
+            int pending = catalog.IndexOf("if (IsCatalogRefreshBlocked())", StringComparison.Ordinal);
             int commit = catalog.IndexOf("Volatile.Write(ref _knownPortableNames", StringComparison.Ordinal);
-            Require(pending >= 0 && commit > pending && catalog[pending..commit].Contains("_catalogRefreshPending = true;") &&
-                catalog[pending..commit].Contains("return;"),
+            Require(gate.Contains("_dockIncomingGap is not null") && gate.Contains("_itemReorderSession is not null") &&
+                pending >= 0 && commit > pending && catalog[pending..commit].Contains("_catalogRefreshPending = true;") &&
+                catalog[pending..commit].Contains("return false;"),
                 "A scan completed during the preview must defer its UI commit and remain pending.");
             string returning = Method(incoming, "internal void UpdateIncomingDockGap(NativeMethods.POINT");
             string candidate = Method(Source("AppHost.cs"), "internal void UpdateOrganizerDragHover(MainWindow source, Guid draggedOrganizerId");

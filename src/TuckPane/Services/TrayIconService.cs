@@ -17,17 +17,29 @@ public sealed class TrayIconService : IDisposable
     private const uint CallbackMessage = NativeMethods.WM_APP + 73;
     private const uint IconId = 1;
     private static readonly UIntPtr SubclassId = new(0x47464F4CUL);
+    private static readonly uint TaskbarCreatedMessage = NativeMethods.RegisterWindowMessage("TaskbarCreated");
     private readonly IntPtr _window;
     private readonly Func<bool> _isStartupEnabled;
     private readonly Func<bool> _isTransferActive;
     private readonly Action<TrayCommand> _command;
     private readonly NativeMethods.SubclassProc _subclass;
     private readonly Func<string>? _lifecycleContext;
+    private readonly Action? _onSessionEnding;
+    private readonly Action? _onDisplayChanged;
+    private readonly Action? _onTaskbarRecreated;
     private NativeMethods.NOTIFYICONDATA _data;
     private IntPtr _icon;
+    private bool _disposed;
 
-    public TrayIconService(IntPtr window, Func<bool> isStartupEnabled, Func<bool> isTransferActive, Action<TrayCommand> command,
-        Func<string>? lifecycleContext = null)
+    public TrayIconService(
+        IntPtr window,
+        Func<bool> isStartupEnabled,
+        Func<bool> isTransferActive,
+        Action<TrayCommand> command,
+        Func<string>? lifecycleContext = null,
+        Action? onSessionEnding = null,
+        Action? onDisplayChanged = null,
+        Action? onTaskbarRecreated = null)
     {
         _window = window;
         _isStartupEnabled = isStartupEnabled;
@@ -35,15 +47,24 @@ public sealed class TrayIconService : IDisposable
         _command = command;
         _subclass = WindowProc;
         _lifecycleContext = lifecycleContext;
+        _onSessionEnding = onSessionEnding;
+        _onDisplayChanged = onDisplayChanged;
+        _onTaskbarRecreated = onTaskbarRecreated;
 
         string iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "TuckPane.ico");
         _icon = NativeMethods.LoadImage(IntPtr.Zero, iconPath, NativeMethods.IMAGE_ICON, 0, 0, NativeMethods.LR_LOADFROMFILE | NativeMethods.LR_DEFAULTSIZE);
         _data = CreateData();
         bool subclassAdded = NativeMethods.SetWindowSubclass(_window, _subclass, SubclassId, IntPtr.Zero);
-        bool iconAdded = NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_ADD, ref _data);
+        (bool iconAdded, bool versionSet) = AddIcon();
+        AppLogger.Lifecycle("tray-created", $"hwnd=0x{_window:X} subclass={subclassAdded} icon={iconAdded} version={versionSet}");
+    }
+
+    private (bool Added, bool VersionSet) AddIcon()
+    {
+        bool added = NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_ADD, ref _data);
         _data.uTimeoutOrVersion = NativeMethods.NOTIFYICON_VERSION_4;
         bool versionSet = NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_SETVERSION, ref _data);
-        AppLogger.Lifecycle("tray-created", $"hwnd=0x{_window:X} subclass={subclassAdded} icon={iconAdded} version={versionSet}");
+        return (added, versionSet);
     }
 
     public void ApplyLanguage()
@@ -55,6 +76,8 @@ public sealed class TrayIconService : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         AppLogger.Lifecycle("tray-dispose", $"hwnd=0x{_window:X}");
         _ = NativeMethods.Shell_NotifyIcon(NativeMethods.NIM_DELETE, ref _data);
         _ = NativeMethods.RemoveWindowSubclass(_window, _subclass, SubclassId);
@@ -77,14 +100,44 @@ public sealed class TrayIconService : IDisposable
             }
             catch { /* A diagnostic callback must never interrupt the native message chain. */ }
         }
+        if (!_disposed && message is NativeMethods.WM_QUERYENDSESSION or NativeMethods.WM_ENDSESSION)
+        {
+            bool ending = message == NativeMethods.WM_QUERYENDSESSION || wParam != UIntPtr.Zero;
+            if (ending)
+            {
+                try { _onSessionEnding?.Invoke(); }
+                catch (Exception ex) { AppLogger.Error("Failed to flush state during Windows session end.", ex); }
+            }
+        }
+        if (!_disposed && message is NativeMethods.WM_DISPLAYCHANGE or NativeMethods.WM_SETTINGCHANGE)
+        {
+            DisplayPlacementService.InvalidateDisplayCache();
+            if (message == NativeMethods.WM_SETTINGCHANGE)
+            {
+                StorageService.InvalidateExplorerPreferencesCache();
+            }
+            if (message == NativeMethods.WM_DISPLAYCHANGE)
+            {
+                try { _onDisplayChanged?.Invoke(); }
+                catch (Exception ex) { AppLogger.Error("Failed to dispatch display change notification.", ex); }
+            }
+        }
+        if (!_disposed && TaskbarCreatedMessage != 0 && message == TaskbarCreatedMessage)
+        {
+            (bool added, bool versionSet) = AddIcon();
+            AppLogger.Lifecycle("tray-reconnect", $"hwnd=0x{hWnd:X} icon={added} version={versionSet}");
+            try { _onTaskbarRecreated?.Invoke(); }
+            catch (Exception ex) { AppLogger.Error("Failed to dispatch taskbar recreation notification.", ex); }
+        }
         if (message == CallbackMessage)
         {
-            int mouseMessage = unchecked((int)((long)lParam & 0xFFFF));
-            if (mouseMessage is NativeMethods.WM_LBUTTONUP or (int)NativeMethods.WM_LBUTTONDBLCLK)
+            int notification = unchecked((int)((long)lParam & 0xFFFF));
+            if (notification is NativeMethods.WM_LBUTTONUP or (int)NativeMethods.WM_LBUTTONDBLCLK or
+                NativeMethods.NIN_SELECT or NativeMethods.NIN_KEYSELECT)
             {
                 _command(TrayCommand.OpenConsole);
             }
-            else if (mouseMessage is NativeMethods.WM_RBUTTONUP or (int)NativeMethods.WM_CONTEXTMENU)
+            else if (notification is NativeMethods.WM_RBUTTONUP or (int)NativeMethods.WM_CONTEXTMENU)
             {
                 ShowMenu();
             }
@@ -114,6 +167,7 @@ public sealed class TrayIconService : IDisposable
             _ = NativeMethods.GetCursorPos(out NativeMethods.POINT point);
             _ = NativeMethods.SetForegroundWindow(_window);
             uint selected = NativeMethods.TrackPopupMenu(menu, NativeMethods.TPM_RETURNCMD | NativeMethods.TPM_RIGHTBUTTON, point.X, point.Y, 0, _window, IntPtr.Zero);
+            _ = NativeMethods.PostMessage(_window, NativeMethods.WM_NULL, UIntPtr.Zero, IntPtr.Zero);
             if (selected != 0)
             {
                 _command((TrayCommand)selected);

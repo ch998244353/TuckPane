@@ -1,3 +1,6 @@
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Diagnostics;
 using Microsoft.UI;
@@ -29,25 +32,33 @@ public sealed partial class NoteWindow : Window
     private readonly NoteStore _store;
     private readonly Guid? _organizerId;
     private string? _externalPath;
-    private readonly PortableNoteDocument? _portableDocument;
+    private PortableNoteSnapshotDigest? _lastPortableSave;
+    private bool _skipInitialThemeWrite;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _saveTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _idleReclaimTimer;
+    private readonly SecondaryWindowIdleTracker _idleTracker = new();
+    private long _idleReclaimGeneration;
+    private int _activeSaveCount;
     private readonly NoteSaveSequence _saveSequence;
     private readonly NotePlacementRecovery _placementRecovery;
     private readonly AccessibilitySettings _accessibility = new();
     private AppWindow _appWindow = null!;
     private InputNonClientPointerSource? _titleInput;
     private NativeWindowChromeController? _chrome;
+    private Microsoft.Web.WebView2.Core.CoreWebView2? _coreWebView2;
     private IntPtr _hwnd;
     private bool _initialized;
     private bool _editorReady;
     private bool _editorInitializing;
     private bool _permanentClose;
+    private long _showRequestVersion;
     private bool _visibleValue;
     private bool _visible
     {
         get => _visibleValue;
         set
         {
+            if (value) ++_showRequestVersion;
             if (_visibleValue == value) return;
             _visibleValue = value;
             _host.NotifyDockOpenStateChanged();
@@ -76,7 +87,6 @@ public sealed partial class NoteWindow : Window
         _store = store;
         _organizerId = organizerId;
         _externalPath = externalPath is null ? null : Path.GetFullPath(externalPath);
-        _portableDocument = portableDocument;
         _saveSequence = new NoteSaveSequence(async readEditor =>
         {
             await EnsureDocumentLoadedAsync();
@@ -87,6 +97,11 @@ public sealed partial class NoteWindow : Window
             ArgumentNullException.ThrowIfNull(portableDocument);
             _document = new NoteDocument { Html = portableDocument.Html };
             _documentLoadTask = Task.FromResult(_document);
+            PortableNoteDocument initialSnapshot = CapturePortableSnapshot(_definition.Placement);
+            initialSnapshot.Theme = portableDocument.Theme;
+            _lastPortableSave = PortableNoteSnapshotDigest.From(initialSnapshot);
+            // Showing the preferred palette does not by itself change the file.
+            _skipInitialThemeWrite = _definition.Theme != portableDocument.Theme;
         }
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
@@ -99,7 +114,12 @@ public sealed partial class NoteWindow : Window
         _saveTimer = DispatcherQueue.CreateTimer();
         _saveTimer.Interval = TimeSpan.FromMilliseconds(350);
         _saveTimer.IsRepeating = false;
-        _saveTimer.Tick += async (_, _) => await FlushAsync(readEditor: false);
+        _saveTimer.Tick += SaveTimer_Tick;
+
+        _idleReclaimTimer = DispatcherQueue.CreateTimer();
+        _idleReclaimTimer.Interval = SecondaryWindowIdleTracker.DefaultIdleTimeout;
+        _idleReclaimTimer.IsRepeating = false;
+        _idleReclaimTimer.Tick += IdleReclaimTimer_Tick;
 
         Activated += NoteWindow_Activated;
         Closed += NoteWindow_Closed;
@@ -115,7 +135,7 @@ public sealed partial class NoteWindow : Window
     internal async Task ApplyGlobalThemeAsync(NoteTheme theme)
     {
         _definition.Theme = theme;
-        if (_portableDocument is not null) _portableDocument.Theme = theme;
+        _skipInitialThemeWrite = false;
         try { ApplyTheme(); }
         catch (Exception ex)
         {
@@ -123,11 +143,12 @@ public sealed partial class NoteWindow : Window
             throw;
         }
         Exception? editorFailure = null;
-        if (_editorReady && Editor.CoreWebView2 is not null)
+        if (_editorReady && Editor.CoreWebView2 is { } core)
         {
             try
             {
-                await Editor.CoreWebView2.ExecuteScriptAsync(
+                if (core.IsSuspended) core.Resume();
+                await core.ExecuteScriptAsync(
                     $"window.__tuckpane?.setTheme({JsonSerializer.Serialize(GetCssPalette())})");
             }
             catch (Exception ex)
@@ -139,6 +160,8 @@ public sealed partial class NoteWindow : Window
         }
         if (_externalPath is not null && !await FlushAsync(readEditor: true))
             throw new IOException(AppStrings.Get("NoteThemeDocumentSaveFailed"));
+        if (!_visible && !_permanentClose && _idleTracker.IsScheduled)
+            await SuspendWebViewAsync(_showRequestVersion);
         if (editorFailure is not null) throw new InvalidOperationException("Note editor theme synchronization failed.", editorFailure);
     }
 
@@ -187,6 +210,8 @@ public sealed partial class NoteWindow : Window
     internal void ShowAndActivate()
     {
         InitializeHostWindow();
+        CancelIdleReclaim();
+        ResumeWebView();
         _visible = true;
         if (_appWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
             presenter.Restore(activateWindow: true);
@@ -204,6 +229,7 @@ public sealed partial class NoteWindow : Window
         _ = NativeMethods.SetForegroundWindow(_hwnd);
         _ = DispatcherQueue.TryEnqueue(() =>
         {
+            if (_permanentClose) return;
             UpdateTitlePassthrough();
             _ = FocusEditorAsync();
         });
@@ -211,6 +237,7 @@ public sealed partial class NoteWindow : Window
 
     internal void HideForTray()
     {
+        CancelIdleReclaim();
         if (!_visible) return;
         _visible = false;
         _appWindow.Hide();
@@ -219,20 +246,26 @@ public sealed partial class NoteWindow : Window
     internal void RestoreFromTray()
     {
         if (_permanentClose) return;
+        CancelIdleReclaim();
+        ResumeWebView();
         _visible = true;
         _appWindow.Show(activateWindow: false);
     }
 
     internal async Task HideAsync()
     {
-        if (_permanentClose) return;
-        await FlushAsync(readEditor: true);
+        long showRequestVersion = _showRequestVersion;
+        if (_permanentClose || !await FlushAsync(readEditor: true) || _permanentClose ||
+            showRequestVersion != _showRequestVersion) return;
         _visible = false;
         _appWindow.Hide();
+        ScheduleIdleReclaim();
+        await SuspendWebViewAsync(showRequestVersion);
     }
 
     internal async Task<bool> FlushAndHideForDragAsync()
     {
+        CancelIdleReclaim();
         bool wasVisible = _visible;
         if (!await FlushAsync(readEditor: true))
             throw new IOException(AppStrings.Get("NoteDragSaveFailed"));
@@ -247,6 +280,8 @@ public sealed partial class NoteWindow : Window
     internal void RestoreAfterDrag()
     {
         if (_permanentClose) return;
+        CancelIdleReclaim();
+        ResumeWebView();
         _visible = true;
         _appWindow.Show(activateWindow: false);
     }
@@ -254,6 +289,7 @@ public sealed partial class NoteWindow : Window
     internal async Task ClosePermanentlyAsync()
     {
         if (_permanentClose) return;
+        CancelIdleReclaim();
         await FlushAsync(readEditor: true);
         _permanentClose = true;
         Close();
@@ -265,9 +301,89 @@ public sealed partial class NoteWindow : Window
     internal void ClosePermanentlyWithoutSave()
     {
         if (_permanentClose) return;
+        CancelIdleReclaim();
         _saveTimer.Stop();
         _permanentClose = true;
         Close();
+    }
+
+    private void ScheduleIdleReclaim()
+    {
+        if (_permanentClose || _visible) return;
+        _idleReclaimGeneration = _idleTracker.MarkHiddenEligible(Environment.TickCount64);
+        _idleReclaimTimer.Stop();
+        _idleReclaimTimer.Interval = SecondaryWindowIdleTracker.DefaultIdleTimeout;
+        _idleReclaimTimer.Start();
+    }
+
+    private void CancelIdleReclaim()
+    {
+        _idleTracker.Cancel();
+        _idleReclaimTimer.Stop();
+    }
+
+    private void IdleReclaimTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    {
+        if (_permanentClose || _visible) return;
+        if (_saveTimer.IsRunning || _activeSaveCount > 0 || _renaming)
+        {
+            ScheduleIdleReclaim();
+            return;
+        }
+        if (!_idleTracker.ShouldReclaim(_idleReclaimGeneration, Environment.TickCount64, SecondaryWindowIdleTracker.DefaultIdleTimeout))
+        {
+            return;
+        }
+        _host.ReclaimNoteWindow(this);
+    }
+
+    private void ResumeWebView()
+    {
+        if (_permanentClose) return;
+        if (Editor.Visibility != Visibility.Visible) Editor.Visibility = Visibility.Visible;
+        if (_coreWebView2 is not { } core) return;
+        try
+        {
+            core.MemoryUsageTargetLevel = Microsoft.Web.WebView2.Core.CoreWebView2MemoryUsageTargetLevel.Normal;
+            if (core.IsSuspended) core.Resume();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error($"恢复便签 WebView2 失败：{Id}", ex);
+        }
+    }
+
+    private async Task SuspendWebViewAsync(long showRequestVersion)
+    {
+        if (_permanentClose || _visible || showRequestVersion != _showRequestVersion ||
+            !_editorReady || _coreWebView2 is not { } core)
+        {
+            return;
+        }
+        try
+        {
+            // WebView2 requires the controller to be non-visible before TrySuspendAsync can succeed.
+            Editor.Visibility = Visibility.Collapsed;
+            core.MemoryUsageTargetLevel = Microsoft.Web.WebView2.Core.CoreWebView2MemoryUsageTargetLevel.Low;
+            await core.TrySuspendAsync();
+            if (!_permanentClose && (_visible || showRequestVersion != _showRequestVersion))
+            {
+                ResumeWebView();
+            }
+        }
+        catch (Exception ex)
+        {
+            if (!_permanentClose && (_visible || showRequestVersion != _showRequestVersion))
+                ResumeWebView();
+            AppLogger.Error($"挂起隐藏便签 WebView2 失败：{Id}", ex);
+        }
+    }
+
+    private async void SaveTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    {
+        if (_permanentClose) return;
+        try { await FlushAsync(readEditor: false); }
+        catch (Exception ex) { AppLogger.Error($"便签定时保存失败：{Id}", ex); }
     }
 
     internal void UpdateTitle()
@@ -297,29 +413,26 @@ public sealed partial class NoteWindow : Window
         AutomationProperties.SetName(CloseButton, AppStrings.Get("CloseNote"));
         AutomationProperties.SetAutomationId(CloseButton, $"CloseNote-{Id:N}");
         ToolTipService.SetToolTip(CloseButton, AppStrings.Get("CloseNote"));
-        if (_editorReady) _ = SendEditorLoadAsync();
+        if (_editorReady) _ = SendEditorLanguageAsync();
     }
 
     private async void NoteWindow_Activated(object sender, WindowActivatedEventArgs args)
     {
-        if (_editorReady || _editorInitializing) return;
+        if (_permanentClose || _editorReady || _editorInitializing) return;
         _editorInitializing = true;
         try
         {
             await EnsureDocumentLoadedAsync();
+            if (_permanentClose) return;
             await Editor.EnsureCoreWebView2Async();
+            if (_permanentClose) return;
             if (Editor.CoreWebView2 is not { } core) throw new InvalidOperationException("WebView2 did not initialize.");
+            _coreWebView2 = core;
             core.Settings.AreDefaultContextMenusEnabled = false;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
-            core.NewWindowRequested += (_, eventArgs) => eventArgs.Handled = true;
-            core.NavigationStarting += (_, eventArgs) =>
-            {
-                if (_editorUri is null || !Uri.TryCreate(eventArgs.Uri, UriKind.Absolute, out Uri? target) ||
-                    !target.IsFile || !Path.GetFullPath(target.LocalPath)
-                        .Equals(Path.GetFullPath(_editorUri.LocalPath), StringComparison.OrdinalIgnoreCase))
-                    eventArgs.Cancel = true;
-            };
+            core.NewWindowRequested += CoreWebView2_NewWindowRequested;
+            core.NavigationStarting += CoreWebView2_NavigationStarting;
             core.WebMessageReceived += CoreWebView2_WebMessageReceived;
             string htmlPath = Path.Combine(AppContext.BaseDirectory, "Assets", "NoteEditor.html");
             _editorUri = new Uri(htmlPath);
@@ -329,12 +442,27 @@ public sealed partial class NoteWindow : Window
         catch (Exception ex)
         {
             AppLogger.Error($"无法初始化便签编辑器：{Id}", ex);
-            ShowError(AppStrings.Format("NoteEditorErrorFormat", ex.Message));
+            if (!_permanentClose) ShowError(AppStrings.Format("NoteEditorErrorFormat", ex.Message));
         }
         finally
         {
             _editorInitializing = false;
         }
+    }
+
+    private void CoreWebView2_NewWindowRequested(
+        Microsoft.Web.WebView2.Core.CoreWebView2 sender,
+        Microsoft.Web.WebView2.Core.CoreWebView2NewWindowRequestedEventArgs eventArgs) =>
+        eventArgs.Handled = true;
+
+    private void CoreWebView2_NavigationStarting(
+        Microsoft.Web.WebView2.Core.CoreWebView2 sender,
+        Microsoft.Web.WebView2.Core.CoreWebView2NavigationStartingEventArgs eventArgs)
+    {
+        if (_editorUri is null || !Uri.TryCreate(eventArgs.Uri, UriKind.Absolute, out Uri? target) ||
+            !target.IsFile || !Path.GetFullPath(target.LocalPath)
+                .Equals(Path.GetFullPath(_editorUri.LocalPath), StringComparison.OrdinalIgnoreCase))
+            eventArgs.Cancel = true;
     }
 
     private async void CoreWebView2_WebMessageReceived(
@@ -409,13 +537,23 @@ public sealed partial class NoteWindow : Window
         string script = $"window.__tuckpane?.load({JsonSerializer.Serialize(_document.Html)}," +
             $"{_definition.FontSize.ToString(System.Globalization.CultureInfo.InvariantCulture)}," +
             $"{JsonSerializer.Serialize(GetCssPalette())},{JsonSerializer.Serialize(_definition.ShowRuledLines)}," +
-            $"{JsonSerializer.Serialize(AppStrings.Get("NotePlaceholder"))}," +
-            $"{JsonSerializer.Serialize(AppStrings.GetLanguageTag(AppStrings.Language))}," +
-            $"{JsonSerializer.Serialize(AppStrings.Get("NotePastedImage"))}," +
-            $"{JsonSerializer.Serialize(AppStrings.Get("NoteResizeImage"))}," +
+            $"{EditorLanguageArguments()}," +
             $"{JsonSerializer.Serialize(AppLogger.PerformanceTraceEnabled)})";
         await Editor.CoreWebView2.ExecuteScriptAsync(script);
     }
+
+    private async Task SendEditorLanguageAsync()
+    {
+        if (Editor.CoreWebView2 is not { } core) return;
+        try { await core.ExecuteScriptAsync($"window.__tuckpane?.setLanguage({EditorLanguageArguments()})"); }
+        catch (Exception ex) { AppLogger.Error($"无法更新便签编辑器语言：{Id}", ex); }
+    }
+
+    private static string EditorLanguageArguments() => string.Join(',',
+        JsonSerializer.Serialize(AppStrings.Get("NotePlaceholder")),
+        JsonSerializer.Serialize(AppStrings.GetLanguageTag(AppStrings.Language)),
+        JsonSerializer.Serialize(AppStrings.Get("NotePastedImage")),
+        JsonSerializer.Serialize(AppStrings.Get("NoteResizeImage")));
 
     private async Task FocusEditorAsync()
     {
@@ -426,8 +564,10 @@ public sealed partial class NoteWindow : Window
 
     private async Task ReadEditorStateAsync()
     {
-        if (!_editorReady || Editor.CoreWebView2 is null) return;
-        string json = await Editor.CoreWebView2.ExecuteScriptAsync("window.__tuckpane?.getState()");
+        if (!_editorReady || Editor.CoreWebView2 is not { } core) return;
+        if (core.IsSuspended) core.Resume();
+        string script = _externalPath is null ? "window.__tuckpane?.getState()" : "window.__tuckpane?.getState(false)";
+        string json = await core.ExecuteScriptAsync(script);
         if (string.IsNullOrWhiteSpace(json) || json == "null") return;
         using JsonDocument state = JsonDocument.Parse(json);
         if (state.RootElement.TryGetProperty("html", out JsonElement html))
@@ -447,6 +587,7 @@ public sealed partial class NoteWindow : Window
 
     internal async Task BeginDirectoryRenameAsync()
     {
+        CancelIdleReclaim();
         _saveTimer.Stop();
         if (await FlushCoreAsync(readEditor: true, holdForDirectoryRename: true))
         {
@@ -465,10 +606,11 @@ public sealed partial class NoteWindow : Window
     private async Task<bool> FlushCoreAsync(bool readEditor, bool holdForDirectoryRename = false)
     {
         long traceStart = AppLogger.PerformanceTraceEnabled ? Stopwatch.GetTimestamp() : 0;
+        _activeSaveCount++;
         try
         {
             await _saveSequence.SaveAsync(readEditor, holdForDirectoryRename);
-            if (_saveErrorVisible)
+            if (!_permanentClose && _saveErrorVisible)
             {
                 ErrorBar.IsOpen = false;
                 _saveErrorVisible = false;
@@ -478,11 +620,12 @@ public sealed partial class NoteWindow : Window
         catch (Exception ex)
         {
             AppLogger.Error($"无法保存便签：{Id}", ex);
-            ShowError(AppStrings.Format("NoteSaveErrorFormat", ex.Message), isSaveError: true);
+            if (!_permanentClose) ShowError(AppStrings.Format("NoteSaveErrorFormat", ex.Message), isSaveError: true);
             return false;
         }
         finally
         {
+            _activeSaveCount--;
             if (traceStart != 0) AppLogger.Performance($"note-save id={Id} totalMs={Stopwatch.GetElapsedTime(traceStart).TotalMilliseconds:F2}");
         }
     }
@@ -500,18 +643,105 @@ public sealed partial class NoteWindow : Window
             };
         }
         // Capture on the UI thread; this snapshot cannot change while the atomic write waits.
-        var portable = new PortableNoteDocument
-        {
-            Theme = _definition.Theme,
-            FontSize = _definition.FontSize,
-            ShowRuledLines = _definition.ShowRuledLines,
-            Placement = NotePlacementRecovery.ToPortable(_definition.Placement),
-            Html = _document.Html
-        };
+        var portable = CapturePortableSnapshot(_definition.Placement);
+        PortableNoteSnapshotDigest digest = PortableNoteSnapshotDigest.From(portable);
+        if (_lastPortableSave is { } previous && previous.Matches(digest, _skipInitialThemeWrite))
+            return () => Task.CompletedTask;
         string path = _externalPath;
         // File opening/replacement also have synchronous phases; keep them off the input dispatcher.
-        return () => Task.Run(() => _store.SavePortableAsync(path, portable));
+        return async () =>
+        {
+            await Task.Run(() => _store.SavePortableAsync(path, portable));
+            _lastPortableSave = digest;
+            _skipInitialThemeWrite = false;
+        };
     }
+
+    private PortableNoteDocument CapturePortableSnapshot(NoteWindowPlacement placement) => new()
+    {
+        Theme = _definition.Theme,
+        FontSize = _definition.FontSize,
+        ShowRuledLines = _definition.ShowRuledLines,
+        Placement = NotePlacementRecovery.ToPortable(placement),
+        Html = _document.Html
+    };
+
+    private sealed class PortableNoteSnapshotDigest
+    {
+        private readonly NoteTheme _theme;
+        private readonly double _fontSize;
+        private readonly bool _showRuledLines;
+        private readonly PortableNotePlacement? _placement;
+        private readonly int _htmlLength;
+        private readonly byte[] _htmlSha256;
+
+        private PortableNoteSnapshotDigest(
+            NoteTheme theme,
+            double fontSize,
+            bool showRuledLines,
+            PortableNotePlacement? placement,
+            int htmlLength,
+            byte[] htmlSha256)
+        {
+            _theme = theme;
+            _fontSize = fontSize;
+            _showRuledLines = showRuledLines;
+            _placement = placement;
+            _htmlLength = htmlLength;
+            _htmlSha256 = htmlSha256;
+        }
+
+        internal static PortableNoteSnapshotDigest From(PortableNoteDocument document)
+        {
+            string html = document.Html ?? string.Empty;
+            // Hash UTF-16 char span directly to avoid allocating a multi-MB UTF-8 byte[] on the LOH.
+            byte[] hash = SHA256.HashData(MemoryMarshal.AsBytes(html.AsSpan()));
+            return new PortableNoteSnapshotDigest(
+                document.Theme,
+                document.FontSize,
+                document.ShowRuledLines,
+                document.Placement is null ? null : new PortableNotePlacement
+                {
+                    MonitorDevice = document.Placement.MonitorDevice,
+                    MonitorId = document.Placement.MonitorId,
+                    XDip = document.Placement.XDip,
+                    YDip = document.Placement.YDip,
+                    WidthDip = document.Placement.WidthDip,
+                    HeightDip = document.Placement.HeightDip
+                },
+                html.Length,
+                hash);
+        }
+
+        internal bool Matches(PortableNoteSnapshotDigest other, bool ignoreTheme) =>
+            (ignoreTheme || _theme == other._theme) &&
+            _fontSize == other._fontSize &&
+            _showRuledLines == other._showRuledLines &&
+            _htmlLength == other._htmlLength &&
+            _htmlSha256.AsSpan().SequenceEqual(other._htmlSha256) &&
+            ((_placement, other._placement) switch
+            {
+                (null, null) => true,
+                ({ } first, { } second) => first.XDip == second.XDip && first.YDip == second.YDip &&
+                    first.WidthDip == second.WidthDip && first.HeightDip == second.HeightDip &&
+                    string.Equals(first.MonitorDevice, second.MonitorDevice, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(first.MonitorId ?? string.Empty, second.MonitorId ?? string.Empty, StringComparison.OrdinalIgnoreCase),
+                _ => false
+            });
+    }
+
+    internal static bool PortableSnapshotsMatch(PortableNoteDocument previous, PortableNoteDocument current, bool ignoreTheme) =>
+        (ignoreTheme || previous.Theme == current.Theme) && previous.FontSize == current.FontSize &&
+        previous.ShowRuledLines == current.ShowRuledLines && previous.Html == current.Html &&
+        ((previous.Placement, current.Placement) switch
+        {
+            (null, null) => true,
+            ({ } first, { } second) => first.XDip == second.XDip && first.YDip == second.YDip &&
+                first.WidthDip == second.WidthDip && first.HeightDip == second.HeightDip &&
+                string.Equals(first.MonitorDevice, second.MonitorDevice, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(first.MonitorId ?? string.Empty, second.MonitorId ?? string.Empty, StringComparison.OrdinalIgnoreCase),
+            _ => false
+        });
 
     private async Task EnsureDocumentLoadedAsync()
     {
@@ -553,12 +783,22 @@ public sealed partial class NoteWindow : Window
 
     private async void RuledLinesButton_Click(object sender, RoutedEventArgs e)
     {
-        _definition.ShowRuledLines = RuledLinesButton.IsChecked == true;
-        if (_editorReady)
-            await Editor.CoreWebView2.ExecuteScriptAsync(
-                $"window.__tuckpane?.setRuledLines({JsonSerializer.Serialize(_definition.ShowRuledLines)})");
-        await PersistMetadataAsync();
-        await FocusEditorAsync();
+        if (_permanentClose) return;
+        try
+        {
+            _definition.ShowRuledLines = RuledLinesButton.IsChecked == true;
+            if (_editorReady && Editor.CoreWebView2 is { } core)
+                await core.ExecuteScriptAsync(
+                    $"window.__tuckpane?.setRuledLines({JsonSerializer.Serialize(_definition.ShowRuledLines)})");
+            if (_permanentClose) return;
+            await PersistMetadataAsync();
+            if (!_permanentClose) await FocusEditorAsync();
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error($"切换便签横线失败：{Id}", ex);
+            if (!_permanentClose) ShowError(AppStrings.Format("NoteEditorErrorFormat", ex.Message));
+        }
     }
 
     private async Task PersistMetadataAsync()
@@ -662,9 +902,17 @@ public sealed partial class NoteWindow : Window
 
     private async void WindowRoot_ActualThemeChanged(FrameworkElement sender, object args)
     {
-        ApplyTheme();
-        if (_editorReady)
-            await Editor.CoreWebView2.ExecuteScriptAsync($"window.__tuckpane?.setTheme({JsonSerializer.Serialize(GetCssPalette())})");
+        if (_permanentClose) return;
+        try
+        {
+            ApplyTheme();
+            if (_editorReady && Editor.CoreWebView2 is { } core && !core.IsSuspended)
+                await core.ExecuteScriptAsync($"window.__tuckpane?.setTheme({JsonSerializer.Serialize(GetCssPalette())})");
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error($"同步便签系统主题失败：{Id}", ex);
+        }
     }
 
     private void MinimizeButton_Click(object sender, RoutedEventArgs e)
@@ -672,7 +920,11 @@ public sealed partial class NoteWindow : Window
         if (_appWindow.Presenter is OverlappedPresenter presenter) presenter.Minimize();
     }
 
-    private async void CloseButton_Click(object sender, RoutedEventArgs e) => await HideAsync();
+    private async void CloseButton_Click(object sender, RoutedEventArgs e)
+    {
+        try { await HideAsync(); }
+        catch (Exception ex) { AppLogger.Error($"隐藏便签失败：{Id}", ex); }
+    }
 
     private void TitleDragSurface_SizeChanged(object sender, SizeChangedEventArgs e)
         => UpdateTitlePassthrough();
@@ -777,42 +1029,110 @@ public sealed partial class NoteWindow : Window
         UpdateTitlePassthrough();
     }
 
+    private const double MinimumWidthDip = 280;
+    private const double MinimumHeightDip = 220;
+    private const double MaximumWidthDip = 1600;
+    private const double MaximumHeightDip = 1200;
+    private long _restorePlacementVersion;
+
+    internal void FlushSyncForSessionEnd()
+    {
+        if (_permanentClose) return;
+        _saveTimer.Stop();
+        _definition.Placement = _placementRecovery.CaptureForSave(_definition.Placement);
+        if (_externalPath is null) return;
+        try
+        {
+            PortableNoteDocument portable = CapturePortableSnapshot(_definition.Placement);
+            PortableNoteSnapshotDigest digest = PortableNoteSnapshotDigest.From(portable);
+            if (_lastPortableSave is { } previous && previous.Matches(digest, _skipInitialThemeWrite))
+            {
+                return;
+            }
+            _store.SavePortableSync(_externalPath, portable);
+            _lastPortableSave = digest;
+            _skipInitialThemeWrite = false;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Synchronous note flush during Windows session end failed.", ex);
+        }
+    }
+
     private void RestorePlacement()
     {
         NoteWindowPlacement placement = _placementRecovery.CaptureForSave(_definition.Placement);
-        DisplayInfo display = DisplayPlacementService.GetDisplay(placement.MonitorDevice);
+        DisplayInfo display = DisplayPlacementService.ResolveDisplay(placement.MonitorId, placement.MonitorDevice, out bool isFallback);
+        if (DisplayPlacementService.BackfillMonitorIdentity(placement, display, isFallback))
+        {
+            _definition.Placement = placement;
+        }
         int width = Math.Max(1, (int)Math.Round(placement.WidthDip * display.Scale));
         int height = Math.Max(1, (int)Math.Round(placement.HeightDip * display.Scale));
-        int left = string.IsNullOrWhiteSpace(placement.MonitorDevice)
+        bool hasSavedLocation = !string.IsNullOrWhiteSpace(placement.MonitorId) || !string.IsNullOrWhiteSpace(placement.MonitorDevice);
+        int left = !hasSavedLocation
             ? display.Work.Left + (display.Work.Width - width) / 2
             : display.Work.Left + (int)Math.Round(placement.XDip * display.Scale);
-        int top = string.IsNullOrWhiteSpace(placement.MonitorDevice)
+        int top = !hasSavedLocation
             ? display.Work.Top + (display.Work.Height - height) / 2
             : display.Work.Top + (int)Math.Round(placement.YDip * display.Scale);
-        NativeMethods.RECT bounds = DisplayPlacementService.Clamp(new NativeMethods.RECT
+        NativeMethods.RECT bounds = DisplayPlacementService.ClampOverlappedWindow(new NativeMethods.RECT
         {
             Left = left,
             Top = top,
             Right = left + width,
             Bottom = top + height
-        }, display.Work);
+        }, display.Work, DisplayPlacementService.TryGetOverlappedFrameInsets(_hwnd, display.Scale));
         _restoringPlacement = true;
+        long restoreVersion = ++_restorePlacementVersion;
         _appWindow.MoveAndResize(new RectInt32(bounds.Left, bounds.Top, bounds.Width, bounds.Height));
-        _restoringPlacement = false;
+        if (!DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_restorePlacementVersion == restoreVersion) _restoringPlacement = false;
+            }))
+        {
+            _restoringPlacement = false;
+        }
     }
 
     private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
     {
-        if (_restoringPlacement || (!args.DidPositionChange && !args.DidSizeChange) ||
-            !NativeMethods.GetWindowRect(_hwnd, out NativeMethods.RECT bounds)) return;
+        if (_restoringPlacement || !_visible || (!args.DidPositionChange && !args.DidSizeChange) ||
+            sender.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored }) return;
+        if (args.DidSizeChange)
+        {
+            DisplayInfo currentDisplay = DisplayPlacementService.ForBounds(new NativeMethods.RECT
+            {
+                Left = sender.Position.X,
+                Top = sender.Position.Y,
+                Right = sender.Position.X + sender.Size.Width,
+                Bottom = sender.Position.Y + sender.Size.Height
+            });
+            int clampedWidth = Math.Clamp(sender.Size.Width,
+                (int)Math.Round(MinimumWidthDip * currentDisplay.Scale),
+                (int)Math.Round(MaximumWidthDip * currentDisplay.Scale));
+            int clampedHeight = Math.Clamp(sender.Size.Height,
+                (int)Math.Round(MinimumHeightDip * currentDisplay.Scale),
+                (int)Math.Round(MaximumHeightDip * currentDisplay.Scale));
+            if (clampedWidth != sender.Size.Width || clampedHeight != sender.Size.Height)
+            {
+                _restoringPlacement = true;
+                sender.Resize(new SizeInt32(clampedWidth, clampedHeight));
+                _restoringPlacement = false;
+            }
+        }
+        if (!NativeMethods.GetWindowRect(_hwnd, out NativeMethods.RECT bounds)) return;
         DisplayInfo display = DisplayPlacementService.ForBounds(bounds);
+        double widthDip = Math.Clamp(bounds.Width / display.Scale, MinimumWidthDip, MaximumWidthDip);
+        double heightDip = Math.Clamp(bounds.Height / display.Scale, MinimumHeightDip, MaximumHeightDip);
         NoteWindowPlacement? placement = _placementRecovery.CaptureWindowChange(new NoteWindowPlacement
         {
             MonitorDevice = display.Device,
+            MonitorId = string.IsNullOrWhiteSpace(display.MonitorId) ? null : display.MonitorId,
             XDip = (bounds.Left - display.Work.Left) / display.Scale,
             YDip = (bounds.Top - display.Work.Top) / display.Scale,
-            WidthDip = bounds.Width / display.Scale,
-            HeightDip = bounds.Height / display.Scale
+            WidthDip = widthDip,
+            HeightDip = heightDip
         }, sender.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored });
         if (placement is null) return;
         _definition.Placement = placement;
@@ -829,8 +1149,25 @@ public sealed partial class NoteWindow : Window
 
     private void NoteWindow_Closed(object sender, WindowEventArgs args)
     {
-        WindowRoot.ActualThemeChanged -= WindowRoot_ActualThemeChanged;
+        CancelIdleReclaim();
         _saveTimer.Stop();
+        _saveTimer.Tick -= SaveTimer_Tick;
+        _idleReclaimTimer.Tick -= IdleReclaimTimer_Tick;
+        Activated -= NoteWindow_Activated;
+        Closed -= NoteWindow_Closed;
+        WindowRoot.ActualThemeChanged -= WindowRoot_ActualThemeChanged;
+        if (_appWindow is not null)
+        {
+            _appWindow.Changed -= AppWindow_Changed;
+            _appWindow.Closing -= AppWindow_Closing;
+        }
+        if (_coreWebView2 is { } core)
+        {
+            core.NewWindowRequested -= CoreWebView2_NewWindowRequested;
+            core.NavigationStarting -= CoreWebView2_NavigationStarting;
+            core.WebMessageReceived -= CoreWebView2_WebMessageReceived;
+            _coreWebView2 = null;
+        }
         _chrome?.Dispose();
         _chrome = null;
         Editor.Close();

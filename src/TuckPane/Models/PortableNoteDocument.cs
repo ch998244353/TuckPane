@@ -39,6 +39,10 @@ internal sealed class PortableNotePlacement
     [JsonPropertyName("monitorDevice")]
     public string MonitorDevice { get; set; } = string.Empty;
 
+    [JsonPropertyName("monitorId")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MonitorId { get; set; }
+
     [JsonRequired]
     [JsonPropertyName("xDip")]
     public double XDip { get; set; }

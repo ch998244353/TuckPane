@@ -21,6 +21,7 @@ public sealed partial class MainWindow
     private string? _dockRegionKey;
     private bool _updatingDockInputRegion;
     private int _dockOverflowPixels;
+    private bool _dockMonitorIdentityBackfilled;
 
     private NativeMethods.RECT DockPhysicalBounds(NativeMethods.RECT logical)
     {
@@ -41,7 +42,7 @@ public sealed partial class MainWindow
             point.Properties.IsHorizontalMouseWheel;
         double next = DockLayoutMath.ApplyWheelDelta(_definition.DockIconSizeDip,
             point.Properties.MouseWheelDelta, controlPressed, busy, ref _wheelDeltaRemainder);
-        if (next != _definition.DockIconSizeDip) _host.Console.SetDockSize(OrganizerId, next);
+        if (next != _definition.DockIconSizeDip) _host.SetDockSizeFromWheel(this, next);
     }
 
     private async Task InitializeDockAsync()
@@ -59,12 +60,18 @@ public sealed partial class MainWindow
         ExpandedView.DoubleTapped += Dock_DoubleTapped;
         ExpandedView.ContextRequested += Dock_ContextRequested;
         _desktopLayer.SetExpanded(true, showWindow: false);
+        WidgetPosition? savedCenter = _definition.DockCenter;
+        _dockMonitorIdentityBackfilled = false;
         ApplyDockLayout();
         ApplyTheme();
         RefreshPerformanceSettings();
-        if (_storage.Exists) StartWatcher();
+        StartWatcher();
         await RefreshCatalogAsync(notifyUnsupported: true, refreshIcons: true);
-        await SaveStateAsync();
+        if (!ReferenceEquals(savedCenter, _definition.DockCenter) || _dockMonitorIdentityBackfilled)
+        {
+            _dockMonitorIdentityBackfilled = false;
+            await SaveStateAsync();
+        }
         _host.RefreshDockRunningSubscription();
     }
 
@@ -76,21 +83,51 @@ public sealed partial class MainWindow
         {
             _dockGeometry = DockLayoutMath.Calculate(DockDisplayCount, _definition.DockIconSizeDip,
                 _definition.DockOrientation, _definition.DockSpacingFactor);
-            DisplayInfo display = DisplayPlacementService.GetDisplay(_definition.DockCenter?.MonitorDevice);
-            if (_definition.DockCenter is not { } center || !string.Equals(center.MonitorDevice, display.Device, StringComparison.OrdinalIgnoreCase))
+            DisplayInfo display = DisplayPlacementService.ResolveDisplay(_definition.DockCenter, out bool isFallback);
+            WidgetPosition effectiveCenter;
+            if (_definition.DockCenter is null || !DisplayPlacementService.HasSavedLocation(_definition.DockCenter))
             {
-                _definition.DockCenter = new WidgetPosition
+                effectiveCenter = new WidgetPosition
                 {
                     MonitorDevice = display.Device,
+                    MonitorId = string.IsNullOrWhiteSpace(display.MonitorId) ? null : display.MonitorId,
                     XDip = display.Work.Width / display.Scale / 2,
-                    YDip = display.Work.Height / display.Scale / 2
+                    YDip = display.Work.Height / display.Scale / 2,
+                    SavedWorkAreaWidthDip = display.Work.Width / display.Scale,
+                    SavedWorkAreaHeightDip = display.Work.Height / display.Scale
+                };
+                _definition.DockCenter = effectiveCenter;
+            }
+            else if (isFallback)
+            {
+                // Preserve saved DockCenter while its physical monitor is disconnected/asleep.
+                double workWidthDip = display.Work.Width / display.Scale;
+                double workHeightDip = display.Work.Height / display.Scale;
+                effectiveCenter = new WidgetPosition
+                {
+                    MonitorDevice = display.Device,
+                    MonitorId = string.IsNullOrWhiteSpace(display.MonitorId) ? null : display.MonitorId,
+                    XDip = Math.Clamp(_definition.DockCenter.XDip, 0, workWidthDip),
+                    YDip = Math.Clamp(_definition.DockCenter.YDip, 0, workHeightDip)
                 };
             }
-            var saved = _definition.DockCenter;
+            else
+            {
+                if (DisplayPlacementService.BackfillMonitorIdentity(_definition.DockCenter, display, isFallback: false))
+                {
+                    _dockMonitorIdentityBackfilled = true;
+                }
+                effectiveCenter = _definition.DockCenter;
+            }
             NativeMethods.RECT bounds = DockLayoutMath.CalculateBounds(_dockGeometry,
-                new Vector2((float)(display.Work.Left / display.Scale + saved.XDip),
-                    (float)(display.Work.Top / display.Scale + saved.YDip)), display.Scale);
+                new Vector2((float)(display.Work.Left / display.Scale + effectiveCenter.XDip),
+                    (float)(display.Work.Top / display.Scale + effectiveCenter.YDip)), display.Scale);
+            if (isFallback)
+            {
+                bounds = DisplayPlacementService.Clamp(bounds, display.Work);
+            }
             _compactBounds = bounds;
+            HasInitializedPlacementBounds = true;
             _dockOverflowPixels = _definition.DockOrientation == Models.DockOrientation.Horizontal
                 ? (int)Math.Ceiling((_dockGeometry.IconSize * HoverMaximumScale / 3 + 2) * display.Scale) : 0;
             ExpandedView.Margin = new Thickness(0, _dockOverflowPixels / display.Scale, 0, 0);
@@ -111,7 +148,7 @@ public sealed partial class MainWindow
             _definition.DockOrientation, _definition.DockSpacingFactor);
         ExpandedViewContextMenu.ShouldConstrainToRootBounds = false;
         ExpandedTitleRow.Height = new GridLength(0);
-        ExpandedNameText.Visibility = Visibility.Collapsed;
+        SetExpandedNameVisibility(Visibility.Collapsed);
         CollapseButton.Visibility = Visibility.Collapsed;
         ItemsScrollView.Margin = new Thickness(0);
         ItemsScrollView.HorizontalScrollMode = ScrollingScrollMode.Disabled;
@@ -138,10 +175,11 @@ public sealed partial class MainWindow
     {
         if (!TryGetLogicalWindowRect(out var bounds)) return;
         DisplayInfo display = DisplayPlacementService.ForBounds(bounds);
-        double scale = Math.Max(1, NativeMethods.GetDpiForWindow(_hwnd) / 96d);
+        double scale = Math.Max(1, display.Scale);
         _definition.DockCenter = new WidgetPosition
         {
             MonitorDevice = display.Device,
+            MonitorId = string.IsNullOrWhiteSpace(display.MonitorId) ? null : display.MonitorId,
             XDip = (bounds.Left + bounds.Width / 2d - display.Work.Left) / scale,
             YDip = (bounds.Top + bounds.Height / 2d - display.Work.Top) / scale,
             SavedWorkAreaWidthDip = display.Work.Width / scale,

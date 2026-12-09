@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using System.Security.Cryptography;
@@ -5,20 +6,100 @@ using System.Text;
 using System.Globalization;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Graphics.Imaging;
-using Windows.Storage;
-using Windows.Storage.FileProperties;
 using Windows.Storage.Streams;
 
 namespace TuckPane.Services;
 
-public sealed class IconCacheService
+public sealed class IconCacheService : IDisposable
 {
     private const int JumboSize = 256;
     private const int FallbackSize = 32;
     private const int MaximumShortcutIconDepth = 4;
     private const string CacheVersion = "v8-resource-icon-bounds";
-    private const int MaximumMemoryIcons = 128;
+    private const int MaximumMemoryIcons = 256;
+    private static readonly HashSet<string> SupportedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp", ".tif", ".tiff", ".jfif", ".heic", ".heif", ".avif"
+    };
+    private static readonly object SnapshotGate = new();
+    private static readonly ConcurrentDictionary<string, Lazy<Task<IconSnapshot?>>> PendingSnapshots =
+        new(StringComparer.OrdinalIgnoreCase);
+    private static readonly IconCacheDiskMaintenance DiskMaintenance = new(AppPaths.IconCacheRoot, SnapshotGate, PendingSnapshots.ContainsKey);
     private readonly OrderedDictionary<string, (string Identity, BitmapSource Image)> _memoryCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Task<BitmapSource?>> _inflightLoads = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _latestBitmapLoads = new(StringComparer.OrdinalIgnoreCase);
+    private long _bitmapLoadVersion;
+
+    public void Dispose()
+    {
+        _memoryCache.Clear();
+        _inflightLoads.Clear();
+        _latestBitmapLoads.Clear();
+    }
+
+    internal static bool IsSupportedImageExtension(string extension) =>
+        !string.IsNullOrEmpty(extension) && SupportedImageExtensions.Contains(extension);
+
+    private static class ShellStaIconWorker
+    {
+        private const uint COINIT_APARTMENTTHREADED = 0x2;
+        private const uint COINIT_DISABLE_OLE1DDE = 0x4;
+        private static readonly BlockingCollection<Action> Queue = [];
+        private static readonly object StartGate = new();
+        private static bool _started;
+
+        [DllImport("ole32.dll")]
+        private static extern int CoInitializeEx(IntPtr reserved, uint concurrencyModel);
+
+        [DllImport("ole32.dll")]
+        private static extern void CoUninitialize();
+
+        internal static Task<T> RunAsync<T>(Func<T> work)
+        {
+            EnsureStarted();
+            var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            Queue.Add(() =>
+            {
+                try { completion.TrySetResult(work()); }
+                catch (Exception ex) { completion.TrySetException(ex); }
+            });
+            return completion.Task;
+        }
+
+        private static void EnsureStarted()
+        {
+            if (Volatile.Read(ref _started)) return;
+            lock (StartGate)
+            {
+                if (_started) return;
+                var worker = new Thread(RunLoop)
+                {
+                    IsBackground = true,
+                    Name = "TuckPane.IconStaWorker"
+                };
+                worker.SetApartmentState(ApartmentState.STA);
+                worker.Start();
+                Volatile.Write(ref _started, true);
+            }
+        }
+
+        private static void RunLoop()
+        {
+            int hr = CoInitializeEx(IntPtr.Zero, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            bool initialized = hr is 0 or 1;
+            try
+            {
+                foreach (Action action in Queue.GetConsumingEnumerable())
+                {
+                    action();
+                }
+            }
+            finally
+            {
+                if (initialized) CoUninitialize();
+            }
+        }
+    }
 
     internal static IntPtr CreateDragBitmap(string path, int size)
     {
@@ -43,34 +124,64 @@ public sealed class IconCacheService
     internal Task<BitmapSource?> GetDockIconAsync(string path, bool refresh = false) =>
         GetIconCoreAsync(path, refresh, dockPresentation: true);
 
-    private async Task<BitmapSource?> GetIconCoreAsync(string path, bool refresh, bool dockPresentation)
+    private Task<BitmapSource?> GetIconCoreAsync(string path, bool refresh, bool dockPresentation)
     {
         string key = Path.GetFullPath(path);
         string memoryKey = dockPresentation ? $"dock-visible-v1|{key}" : key;
-        if (!refresh && TryGetMemoryIcon(memoryKey, identity: null) is { } hotImage) return hotImage;
+        if (!refresh && TryGetMemoryIcon(memoryKey, identity: null) is { } hotImage)
+            return Task.FromResult<BitmapSource?>(hotImage);
+        if (!refresh && _inflightLoads.TryGetValue(memoryKey, out Task<BitmapSource?>? inflight))
+            return inflight;
 
-        string identity = await Task.Run(() => BuildCacheIdentity(key));
-        if (dockPresentation) identity = $"dock-visible-v1|{identity}";
-        if (TryGetMemoryIcon(memoryKey, identity) is { } currentImage) return currentImage;
-        _memoryCache.Remove(memoryKey);
+        long version = ++_bitmapLoadVersion;
+        _latestBitmapLoads[memoryKey] = version;
+        Task<BitmapSource?> task = LoadIconBitmapAsync(key, memoryKey, dockPresentation, version);
+        if (!task.IsCompleted)
+            _inflightLoads[memoryKey] = task;
+        return task;
+    }
 
-        string cachePath = Path.Combine(AppPaths.IconCacheRoot, $"{Hash(identity)}.png");
-        IconSnapshot? snapshot = await Task.Run(() => LoadIconSnapshotAsync(key, cachePath, dockPresentation));
-        if (snapshot is null) return null;
-
-        var image = new WriteableBitmap(snapshot.Width, snapshot.Height);
-        using (Stream pixels = image.PixelBuffer.AsStream())
-            pixels.Write(snapshot.Pixels);
-        image.Invalidate();
-
-        // A per-class icon is usable now, but a later refresh can retry the real item.
-        if (!snapshot.IsTypeIcon)
+    private async Task<BitmapSource?> LoadIconBitmapAsync(string key, string memoryKey, bool dockPresentation, long version)
+    {
+        bool IsLatestLoad() => _latestBitmapLoads.TryGetValue(memoryKey, out long latest) && latest == version;
+        try
         {
-            _memoryCache.Remove(memoryKey);
-            if (_memoryCache.Count == MaximumMemoryIcons) _memoryCache.RemoveAt(0);
-            _memoryCache.Add(memoryKey, (identity, image));
+            string ext = Path.GetExtension(key);
+            string identity = ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase) ||
+                              ext.Equals(".url", StringComparison.OrdinalIgnoreCase)
+                ? await ShellStaIconWorker.RunAsync(() => BuildCacheIdentity(key))
+                : await Task.Run(() => BuildCacheIdentity(key));
+            if (dockPresentation) identity = $"dock-visible-v1|{identity}";
+            if (TryGetMemoryIcon(memoryKey, identity) is { } currentImage) return currentImage;
+            if (IsLatestLoad()) _memoryCache.Remove(memoryKey);
+
+            string cachePath = Path.Combine(AppPaths.IconCacheRoot, $"{Hash(identity)}.png");
+            IconSnapshot? snapshot = await Task.Run(() => LoadIconSnapshotAsync(key, cachePath, dockPresentation));
+            if (snapshot is null) return null;
+            if (TryGetMemoryIcon(memoryKey, identity) is { } sharedImage) return sharedImage;
+
+            var image = new WriteableBitmap(snapshot.Width, snapshot.Height);
+            using (Stream pixels = image.PixelBuffer.AsStream())
+                pixels.Write(snapshot.Pixels);
+            image.Invalidate();
+
+            // A fallback stays retryable, and an older request cannot replace a refreshed image.
+            if (!snapshot.IsTypeIcon && IsLatestLoad())
+            {
+                _memoryCache.Remove(memoryKey);
+                if (_memoryCache.Count == MaximumMemoryIcons) _memoryCache.RemoveAt(0);
+                _memoryCache.Add(memoryKey, (identity, image));
+            }
+            return image;
         }
-        return image;
+        finally
+        {
+            if (IsLatestLoad())
+            {
+                _latestBitmapLoads.Remove(memoryKey);
+                _inflightLoads.Remove(memoryKey);
+            }
+        }
     }
 
     private BitmapSource? TryGetMemoryIcon(string key, string? identity)
@@ -86,19 +197,23 @@ public sealed class IconCacheService
     internal static string BuildCacheIdentity(string path)
     {
         string fullPath = Path.GetFullPath(path);
-        return BuildCacheIdentity(fullPath, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+        return BuildCacheIdentity(fullPath, visited: null);
     }
 
-    private static string BuildCacheIdentity(string fullPath, HashSet<string> visited)
+    private static string BuildCacheIdentity(string fullPath, HashSet<string>? visited)
     {
         try
         {
-            if (File.Exists(fullPath))
+            var file = new FileInfo(fullPath);
+            if (file.Exists)
             {
-                var file = new FileInfo(fullPath);
                 string identity = $"{fullPath}|file|{file.Length}|{file.LastWriteTimeUtc.Ticks}";
+                string extension = file.Extension;
+                if (!extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) &&
+                    !extension.Equals(".url", StringComparison.OrdinalIgnoreCase)) return identity;
+
+                visited ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 if (!visited.Add(fullPath)) return identity;
-                string extension = Path.GetExtension(fullPath);
                 if (extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) &&
                     TryReadShellLinkIconLocation(fullPath, out string iconPath, out int iconIndex))
                 {
@@ -127,11 +242,9 @@ public sealed class IconCacheService
                 }
                 return identity;
             }
-            if (Directory.Exists(fullPath))
-            {
-                var directory = new DirectoryInfo(fullPath);
+            var directory = new DirectoryInfo(fullPath);
+            if (directory.Exists)
                 return $"{fullPath}|directory|0|{directory.LastWriteTimeUtc.Ticks}";
-            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -150,6 +263,19 @@ public sealed class IconCacheService
 
     internal static async Task<IconSnapshot?> LoadIconSnapshotAsync(string path, string cachePath, bool dockPresentation)
     {
+        // The cache file hashes source metadata and presentation, so only concurrent
+        // requests for the same snapshot share the read, extraction and publication.
+        Lazy<Task<IconSnapshot?>> work;
+        lock (SnapshotGate)
+            work = PendingSnapshots.GetOrAdd(cachePath,
+                static (cache, request) => new Lazy<Task<IconSnapshot?>>(() =>
+                    ReadOrCreateSnapshotAsync(request.Path, cache, request.Dock)), (Path: path, Dock: dockPresentation));
+        try { return await work.Value.ConfigureAwait(false); }
+        finally { PendingSnapshots.TryRemove(KeyValuePair.Create(cachePath, work)); }
+    }
+
+    private static async Task<IconSnapshot?> ReadOrCreateSnapshotAsync(string path, string cachePath, bool dockPresentation)
+    {
         if (File.Exists(cachePath))
         {
             try
@@ -163,7 +289,11 @@ public sealed class IconCacheService
                 using SoftwareBitmap bitmap = await decoder.GetSoftwareBitmapAsync(
                     BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied);
                 IconSnapshot cached = CopyIconPixels(bitmap);
-                if (cached.HasVisiblePixels()) return cached;
+                if (cached.HasVisiblePixels())
+                {
+                    DiskMaintenance.NoteRead(cachePath);
+                    return cached;
+                }
             }
             catch (Exception ex)
             {
@@ -176,12 +306,12 @@ public sealed class IconCacheService
 
     private static async Task<IconSnapshot?> RefreshAsync(string path, string cachePath, bool dockPresentation)
     {
-        IconSnapshot? snapshot = await TryExtractImageThumbnailAsync(path);
+        IconSnapshot? snapshot = await TryExtractImageThumbnailAsync(path).ConfigureAwait(false);
         if (snapshot?.HasVisiblePixels() != true)
         {
             try
             {
-                snapshot = await Task.Run(() => ExtractShellIconPixels(path));
+                snapshot = await ShellStaIconWorker.RunAsync(() => ExtractShellIconPixels(path)).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -189,13 +319,14 @@ public sealed class IconCacheService
             }
 
             if (snapshot?.HasVisiblePixels() != true)
-                return await Task.Run(() => TryExtractTypeIconPixels(path, dockPresentation));
+                return await ShellStaIconWorker.RunAsync(() => TryExtractTypeIconPixels(path, dockPresentation)).ConfigureAwait(false);
             if (dockPresentation) snapshot = NormalizeDockIcon(snapshot);
         }
 
         try
         {
-            await WriteIconCacheAsync(cachePath, snapshot);
+            await WriteIconCacheAsync(cachePath, snapshot).ConfigureAwait(false);
+            DiskMaintenance.NoteWrite(cachePath);
         }
         catch (Exception ex)
         {
@@ -207,13 +338,14 @@ public sealed class IconCacheService
     private static async Task WriteIconCacheAsync(string cachePath, IconSnapshot snapshot)
     {
         string directory = Path.GetDirectoryName(cachePath)!;
-        await Task.Run(() => Directory.CreateDirectory(directory)).ConfigureAwait(false);
-        StorageFolder cacheFolder = await StorageFolder.GetFolderFromPathAsync(directory);
-        string temporaryName = $"{Path.GetFileNameWithoutExtension(cachePath)}.{Guid.NewGuid():N}.tmp";
-        StorageFile temporary = await cacheFolder.CreateFileAsync(temporaryName, CreationCollisionOption.FailIfExists);
+        Directory.CreateDirectory(directory);
+        string temporaryPath = Path.Combine(directory, $"{Path.GetFileNameWithoutExtension(cachePath)}.{Guid.NewGuid():N}.tmp");
+        var temporary = new FileStream(temporaryPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+            bufferSize: 4096, FileOptions.Asynchronous);
         try
         {
-            using (IRandomAccessStream output = await temporary.OpenAsync(FileAccessMode.ReadWrite))
+            using (temporary)
+            using (IRandomAccessStream output = temporary.AsRandomAccessStream())
             {
                 using SoftwareBitmap bitmap = SoftwareBitmap.CreateCopyFromBuffer(
                     snapshot.Pixels.AsBuffer(),
@@ -225,36 +357,54 @@ public sealed class IconCacheService
                 encoder.SetSoftwareBitmap(bitmap);
                 await encoder.FlushAsync();
             }
-            File.Move(temporary.Path, cachePath, overwrite: true);
+            File.Move(temporaryPath, cachePath, overwrite: true);
         }
         finally
         {
-            if (File.Exists(temporary.Path)) File.Delete(temporary.Path);
+            if (File.Exists(temporaryPath)) File.Delete(temporaryPath);
         }
     }
 
     private static async Task<IconSnapshot?> TryExtractImageThumbnailAsync(string path)
     {
-        if (!File.Exists(path)) return null;
         string extension = Path.GetExtension(path);
-        if (extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase) ||
-            extension.Equals(".url", StringComparison.OrdinalIgnoreCase) ||
-            IsIconResourceExtension(extension)) return null;
+        if (!IsSupportedImageExtension(extension) || !File.Exists(path)) return null;
         try
         {
-            StorageFile file = await StorageFile.GetFileFromPathAsync(path);
-            if (!file.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase)) return null;
+            await using var fileStream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete,
+                bufferSize: 4096,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            using IRandomAccessStream randomAccess = fileStream.AsRandomAccessStream();
+            BitmapDecoder decoder = await BitmapDecoder.CreateAsync(randomAccess);
+            uint pixelWidth = decoder.OrientedPixelWidth;
+            uint pixelHeight = decoder.OrientedPixelHeight;
+            if (pixelWidth == 0 || pixelHeight == 0) return null;
 
-            using StorageItemThumbnail thumbnail = await file.GetThumbnailAsync(
-                ThumbnailMode.SingleItem,
-                JumboSize,
-                ThumbnailOptions.ResizeThumbnail);
-            if (thumbnail is null || thumbnail.Type != ThumbnailType.Image) return null;
-
-            BitmapDecoder decoder = await BitmapDecoder.CreateAsync(thumbnail);
+            uint targetWidth = pixelWidth;
+            uint targetHeight = pixelHeight;
+            uint longest = Math.Max(pixelWidth, pixelHeight);
+            if (longest > JumboSize)
+            {
+                double scale = (double)JumboSize / longest;
+                targetWidth = Math.Max(1u, (uint)Math.Round(pixelWidth * scale));
+                targetHeight = Math.Max(1u, (uint)Math.Round(pixelHeight * scale));
+            }
+            var transform = new BitmapTransform
+            {
+                ScaledWidth = targetWidth,
+                ScaledHeight = targetHeight,
+                InterpolationMode = BitmapInterpolationMode.Fant
+            };
             using SoftwareBitmap bitmap = await decoder.GetSoftwareBitmapAsync(
                 BitmapPixelFormat.Bgra8,
-                BitmapAlphaMode.Premultiplied);
+                BitmapAlphaMode.Premultiplied,
+                transform,
+                ExifOrientationMode.RespectExifOrientation,
+                ColorManagementMode.ColorManageToSRgb);
             return CopyIconPixels(bitmap);
         }
         catch (Exception ex)
@@ -307,15 +457,10 @@ public sealed class IconCacheService
 
     private static IntPtr GetPreferredIcon(string path, int requestedSize, out int sourceSize)
     {
-        if (TryGetInternetShortcutIcon(path, requestedSize, out IntPtr internetShortcutIcon))
+        if (TryGetShortcutIcon(path, requestedSize, out IntPtr shortcutIcon))
         {
             sourceSize = requestedSize;
-            return internetShortcutIcon;
-        }
-        if (TryGetShellLinkIcon(path, requestedSize, out IntPtr shellLinkIcon))
-        {
-            sourceSize = requestedSize;
-            return shellLinkIcon;
+            return shortcutIcon;
         }
         if (TryGetResourceIcon(path, requestedSize, out IntPtr resourceIcon))
         {
@@ -359,21 +504,11 @@ public sealed class IconCacheService
         return false;
     }
 
-    private static bool TryGetInternetShortcutIcon(string path, int size, out IntPtr icon)
-    {
-        return TryGetShortcutIcon(path, size, out icon);
-    }
-
     private static string ReadInternetShortcutValue(string path, string key)
     {
         var value = new StringBuilder(32768);
         _ = NativeMethods.GetPrivateProfileString("InternetShortcut", key, string.Empty, value, (uint)value.Capacity, path);
         return value.ToString();
-    }
-
-    private static bool TryGetShellLinkIcon(string path, int size, out IntPtr icon)
-    {
-        return TryGetShortcutIcon(path, size, out icon);
     }
 
     private static bool TryGetShortcutIcon(string path, int size, out IntPtr icon)
@@ -553,7 +688,7 @@ public sealed class IconCacheService
             0,
             ref shellInfo,
             (uint)Marshal.SizeOf<NativeMethods.SHFILEINFO>(),
-            NativeMethods.SHGFI_ICON | NativeMethods.SHGFI_SYSICONINDEX);
+            NativeMethods.SHGFI_SYSICONINDEX);
         if (result == UIntPtr.Zero) return false;
 
         if (shellInfo.Icon != IntPtr.Zero) _ = NativeMethods.DestroyIcon(shellInfo.Icon);

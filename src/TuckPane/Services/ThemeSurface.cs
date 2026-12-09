@@ -12,8 +12,6 @@ namespace TuckPane.Services;
 internal sealed class ThemeSurface : IDisposable
 {
     private readonly FrameworkElement _host;
-    private readonly FrameworkElement? _classicHost;
-    private FrameworkElement? _attachedHost;
     private readonly FrameworkElement _geometryHost;
     private readonly ContainerVisual _root;
     private readonly SpriteVisual _highlightVisual;
@@ -22,6 +20,7 @@ internal sealed class ThemeSurface : IDisposable
     private GlassMaterialKind? _highlightKind;
     private GlassMaterialSettings? _lastMaterial;
     private GlassFinishPlan? _lastFinish;
+    private RoundedSurfaceGeometry? _lastGeometry;
     private SpriteVisual? _cornerA;
     private SpriteVisual? _cornerB;
     private SpriteVisual? _grainVisual;
@@ -30,11 +29,9 @@ internal sealed class ThemeSurface : IDisposable
     private double _cornerRadius;
     private bool _disposed;
 
-    internal ThemeSurface(FrameworkElement emptyBackgroundHost, FrameworkElement? geometryHost = null,
-        FrameworkElement? classicHost = null)
+    internal ThemeSurface(FrameworkElement emptyBackgroundHost, FrameworkElement? geometryHost = null)
     {
         _host = emptyBackgroundHost;
-        _classicHost = classicHost;
         _geometryHost = geometryHost ?? emptyBackgroundHost;
         Compositor compositor = ElementCompositionPreview.GetElementVisual(emptyBackgroundHost).Compositor;
         _root = compositor.CreateContainerVisual();
@@ -42,35 +39,13 @@ internal sealed class ThemeSurface : IDisposable
         _clip = compositor.CreateRectangleClip();
         _root.Clip = _clip;
         _highlightVisual = NewLayer();
+        _root.IsVisible = false;
+        ElementCompositionPreview.SetElementChildVisual(_host, _root);
 
         _geometryHost.Loaded += Host_Loaded;
         _geometryHost.SizeChanged += Host_SizeChanged;
         AttachXamlRoot(_geometryHost.XamlRoot);
         UpdateGeometry();
-    }
-
-    // The original desktop finish was drawn on the SystemBackdropElement.
-    // Keep that exact stacking order until a different finish is requested.
-    // Preview cards and dialogs each have just one host.
-    private void SelectHost(GlassMaterialSettings material)
-    {
-        FrameworkElement next = material == GlassMaterialSettings.Classic ? _classicHost ?? _host : _host;
-        if (ReferenceEquals(_attachedHost, next)) return;
-        DetachVisual();
-        // Once connected, WinUI can own the backdrop element's child visual.
-        // Preserve its ownership when switching back to the legacy finish.
-        if (ReferenceEquals(next, _classicHost) && ElementCompositionPreview.GetElementChildVisual(next) is not null)
-            return;
-        ElementCompositionPreview.SetElementChildVisual(next, _root);
-        _attachedHost = next;
-    }
-
-    private void DetachVisual()
-    {
-        if (_attachedHost is not null &&
-            ReferenceEquals(ElementCompositionPreview.GetElementChildVisual(_attachedHost), _root))
-            ElementCompositionPreview.SetElementChildVisual(_attachedHost, null);
-        _attachedHost = null;
     }
 
     private SpriteVisual NewLayer(bool aboveCorners = false)
@@ -89,10 +64,11 @@ internal sealed class ThemeSurface : IDisposable
         var finish = GlassMaterialOptics.Resolve(theme, useEffects);
         var material = theme.Material;
         if (_lastFinish == finish && _lastMaterial == material) return;
+        GlassFinishPlan? previous = _lastFinish;
+        GlassMaterialSettings? previousMaterial = _lastMaterial;
         // Keep a failed attempt retryable, even when returning to the last good settings.
         _lastFinish = null;
-        SelectHost(material);
-        _root.IsVisible = finish.ShowFinish;
+        if (previous?.ShowFinish != finish.ShowFinish) _root.IsVisible = finish.ShowFinish;
         if (!finish.ShowFinish)
         {
             SetGrain(0);
@@ -103,9 +79,14 @@ internal sealed class ThemeSurface : IDisposable
 
         try
         {
-            SetHighlight(material.Kind, finish.LightOrigin, finish.Reflection);
-            SetCorner(ref _cornerA, finish.LightOrigin, material.ColorAArgb, finish.ColorOpacity);
-            SetCorner(ref _cornerB, Vector2.One - finish.LightOrigin, material.ColorBArgb, finish.ColorOpacity * .88f);
+            bool movedLight = previous?.LightOrigin != finish.LightOrigin;
+            if (previousMaterial?.Kind != material.Kind || previous?.Reflection != finish.Reflection || movedLight)
+                SetHighlight(material.Kind, finish.LightOrigin, finish.Reflection, movedLight, previous?.Reflection > 0);
+            bool relit = movedLight || previous?.ColorOpacity != finish.ColorOpacity;
+            if (relit || previousMaterial?.ColorAArgb != material.ColorAArgb)
+                SetCorner(ref _cornerA, finish.LightOrigin, material.ColorAArgb, finish.ColorOpacity);
+            if (relit || previousMaterial?.ColorBArgb != material.ColorBArgb)
+                SetCorner(ref _cornerB, Vector2.One - finish.LightOrigin, material.ColorBArgb, finish.ColorOpacity * .88f);
         }
         catch (Exception ex)
         {
@@ -117,7 +98,7 @@ internal sealed class ThemeSurface : IDisposable
 
         try
         {
-            SetGrain(finish.GrainOpacity);
+            if (previous?.GrainOpacity != finish.GrainOpacity) SetGrain(finish.GrainOpacity);
             _lastFinish = finish;
             _lastMaterial = material;
         }
@@ -158,9 +139,10 @@ internal sealed class ThemeSurface : IDisposable
         visual.IsVisible = true;
     }
 
-    private void SetHighlight(GlassMaterialKind kind, Vector2 origin, float opacity)
+    private void SetHighlight(GlassMaterialKind kind, Vector2 origin, float opacity, bool movedLight, bool wasVisible)
     {
-        _highlightVisual.IsVisible = opacity > 0;
+        bool visible = opacity > 0;
+        _highlightVisual.IsVisible = visible;
         if (opacity <= 0) return;
 
         if (_highlightBrush is null || _highlightKind != kind)
@@ -170,9 +152,13 @@ internal sealed class ThemeSurface : IDisposable
             _highlightBrush?.Dispose();
             _highlightBrush = next;
             _highlightKind = kind;
+            movedLight = true;
         }
-        _highlightBrush.StartPoint = origin;
-        _highlightBrush.EndPoint = Vector2.One - origin;
+        if (movedLight || !wasVisible)
+        {
+            _highlightBrush.StartPoint = origin;
+            _highlightBrush.EndPoint = Vector2.One - origin;
+        }
         _highlightVisual.Opacity = opacity;
     }
 
@@ -180,9 +166,9 @@ internal sealed class ThemeSurface : IDisposable
     {
         IReadOnlyList<(float Offset, Color Color)> stops = kind switch
         {
-            GlassMaterialKind.Classic => ThemePalette.GlassHighlightStops,
+            GlassMaterialKind.Classic => PolishedStops,
             GlassMaterialKind.Frosted => FrostedStops,
-            GlassMaterialKind.Mist => ThemePalette.GlassArcStops,
+            GlassMaterialKind.Mist => MistStops,
             _ => PearlStops
         };
         Compositor compositor = _root.Compositor;
@@ -200,11 +186,18 @@ internal sealed class ThemeSurface : IDisposable
         }
     }
 
-    private static Color White(byte alpha) => Color.FromArgb(alpha, 255, 255, 255);
+    private static Color Light(byte alpha) => Color.FromArgb(alpha, 249, 253, 255);
+    private static Color Shade(byte alpha) => Color.FromArgb(alpha, 12, 22, 28);
+    private static readonly (float, Color)[] PolishedStops =
+        [(0, Light(104)), (.08f, Light(66)), (.25f, Light(21)), (.50f, Light(0)),
+         (.66f, Shade(0)), (.87f, Shade(18)), (1, Shade(38))];
     private static readonly (float, Color)[] FrostedStops =
-        [(0, White(75)), (.19f, White(42)), (.45f, White(9)), (.75f, White(0)), (1, White(0))];
+        [(0, Light(92)), (.19f, Light(54)), (.45f, Light(12)), (.68f, Light(0)), (1, Shade(18))];
+    private static readonly (float, Color)[] MistStops =
+        [(0, Light(48)), (.20f, Light(30)), (.43f, Light(0)), (.64f, Shade(0)), (1, Shade(24))];
     private static readonly (float, Color)[] PearlStops =
-        [(0, White(90)), (.055f, White(63)), (.17f, White(15)), (.28f, White(0)), (1, White(0))];
+        [(0, Light(96)), (.055f, Light(66)), (.17f, Light(19)), (.36f, Light(0)),
+         (.72f, Shade(0)), (1, Shade(26))];
 
     private void SetGrain(float amount)
     {
@@ -243,7 +236,7 @@ internal sealed class ThemeSurface : IDisposable
         _geometryHost.Loaded -= Host_Loaded;
         _geometryHost.SizeChanged -= Host_SizeChanged;
         AttachXamlRoot(null);
-        DetachVisual();
+        ElementCompositionPreview.SetElementChildVisual(_host, null);
         SetGrain(0);
         _root.Children.RemoveAll();
         _grainVisual?.Dispose();
@@ -281,7 +274,7 @@ internal sealed class ThemeSurface : IDisposable
 
     private void ApplyGeometry(RoundedSurfaceGeometry surface)
     {
-        if (_disposed) return;
+        if (_disposed || _lastGeometry == surface) return;
         _root.Size = new Vector2(surface.Width, surface.Height);
         _clip.Right = surface.Width;
         _clip.Bottom = surface.Height;
@@ -290,5 +283,6 @@ internal sealed class ThemeSurface : IDisposable
         _clip.TopRightRadius = corner;
         _clip.BottomLeftRadius = corner;
         _clip.BottomRightRadius = corner;
+        _lastGeometry = surface;
     }
 }

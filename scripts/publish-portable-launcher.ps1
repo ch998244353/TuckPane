@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory)]
     [string]$PublishDirectory
@@ -23,8 +23,9 @@ foreach ($name in $launcherFiles) {
     }
 }
 # Both self-contained projects use the same SDK/runtime. Never overwrite the application's runtime.
+$launcherPrefix = [IO.Path]::GetFullPath($launcherRoot).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
 foreach ($file in Get-ChildItem -LiteralPath $launcherRoot -Recurse -File) {
-    $relative = [IO.Path]::GetRelativePath($launcherRoot, $file.FullName)
+    $relative = $file.FullName.Substring($launcherPrefix.Length)
     if ($relative -in $launcherFiles) { continue }
     $existing = Join-Path $publishRoot $relative
     if (-not (Test-Path -LiteralPath $existing -PathType Leaf) -or

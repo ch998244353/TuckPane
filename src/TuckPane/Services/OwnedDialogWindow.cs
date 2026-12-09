@@ -24,9 +24,11 @@ internal sealed class OwnedDialogWindow : Window
     private readonly StackPanel _actions;
     private bool _cancelByDefault;
     private readonly TaskCompletionSource<bool> _completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly AppWindow _appWindow;
     private Func<bool>? _tryAccept;
     private bool _accepted;
     private bool _ownerDisabled;
+    private bool _cleanedUp;
 
     private OwnedDialogWindow(
         IntPtr owner,
@@ -48,7 +50,8 @@ internal sealed class OwnedDialogWindow : Window
         };
         _root.KeyDown += Root_KeyDown;
 
-        var surfaceHost = new SystemBackdropElement { IsHitTestVisible = false };
+        var backdropHost = new SystemBackdropElement { IsHitTestVisible = false };
+        var surfaceHost = new Grid { IsHitTestVisible = false };
         var content = new Grid
         {
             Padding = new Thickness(24, 20, 24, 20),
@@ -56,6 +59,7 @@ internal sealed class OwnedDialogWindow : Window
         };
         content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _root.Children.Add(backdropHost);
         _root.Children.Add(surfaceHost);
         _root.Children.Add(content);
 
@@ -84,21 +88,13 @@ internal sealed class OwnedDialogWindow : Window
         Content = _root;
         IntPtr hwnd = WindowNative.GetWindowHandle(this);
         SystemBackdrop = new TransparentWindowBackdrop();
-        _backdrop.Attach(surfaceHost);
+        _backdrop.Attach(backdropHost);
         _surface = new ThemeSurface(surfaceHost);
 
-        AppWindow appWindow = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(hwnd));
-        appWindow.IsShownInSwitchers = false;
-        appWindow.Closing += (_, args) =>
-        {
-            try { _backdrop.DetachAndClose(); }
-            catch (Exception ex)
-            {
-                args.Cancel = true;
-                AppLogger.Error("Cannot close dialog backdrop safely.", ex);
-            }
-        };
-        if (appWindow.Presenter is OverlappedPresenter presenter)
+        _appWindow = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(hwnd));
+        _appWindow.IsShownInSwitchers = false;
+        _appWindow.Closing += AppWindow_Closing;
+        if (_appWindow.Presenter is OverlappedPresenter presenter)
         {
             presenter.SetBorderAndTitleBar(true, true);
             presenter.IsResizable = false;
@@ -108,7 +104,7 @@ internal sealed class OwnedDialogWindow : Window
         }
 
         NativeMethods.RECT bounds = DisplayPlacementService.CalculateCenteredDialogBounds(display);
-        appWindow.MoveAndResize(new RectInt32(bounds.Left, bounds.Top, bounds.Width, bounds.Height));
+        _appWindow.MoveAndResize(new RectInt32(bounds.Left, bounds.Top, bounds.Width, bounds.Height));
         if (owner != IntPtr.Zero)
         {
             _ = NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWLP_HWNDPARENT, owner);
@@ -171,6 +167,10 @@ internal sealed class OwnedDialogWindow : Window
     }
 
     internal static Task ShowMessageAsync(IntPtr owner, DisplayInfo display, AppHost host,
+        string title, string message, string acknowledgeText) =>
+        CreateMessage(owner, display, host, title, message, acknowledgeText).ShowAsync();
+
+    internal static OwnedDialogWindow CreateMessage(IntPtr owner, DisplayInfo display, AppHost host,
         string title, string message, string acknowledgeText)
     {
         var body = new ScrollViewer
@@ -184,7 +184,7 @@ internal sealed class OwnedDialogWindow : Window
         };
         window._cancelButton.Visibility = Visibility.Collapsed;
         window._root.Loaded += (_, _) => _ = window._primaryButton.Focus(FocusState.Programmatic);
-        return window.ShowAsync();
+        return window;
     }
 
     internal static Task<bool> ShowConfirmationAsync(
@@ -194,7 +194,8 @@ internal sealed class OwnedDialogWindow : Window
         string title,
         string message,
         string primaryText,
-        string cancelText)
+        string cancelText,
+        bool cancelByDefault = false)
     {
         var body = new ScrollViewer
         {
@@ -208,9 +209,11 @@ internal sealed class OwnedDialogWindow : Window
         };
         var window = new OwnedDialogWindow(owner, display, host, title, body, primaryText, cancelText)
         {
+            _cancelByDefault = cancelByDefault,
             _tryAccept = static () => true
         };
-        window._root.Loaded += (_, _) => _ = window._primaryButton.Focus(FocusState.Programmatic);
+        window._root.Loaded += (_, _) =>
+            _ = (cancelByDefault ? window._cancelButton : window._primaryButton).Focus(FocusState.Programmatic);
         return window.ShowAsync();
     }
 
@@ -250,7 +253,14 @@ internal sealed class OwnedDialogWindow : Window
         return await window.ShowAsync() ? choice : null;
     }
 
-    private Task<bool> ShowAsync()
+    internal Task<bool> Completion => _completion.Task;
+
+    internal void Dismiss()
+    {
+        if (!_completion.Task.IsCompleted) CloseDialog();
+    }
+
+    internal Task<bool> ShowAsync()
     {
         try
         {
@@ -264,7 +274,9 @@ internal sealed class OwnedDialogWindow : Window
         }
         catch
         {
-            RestoreOwner();
+            CleanupResources();
+            try { Close(); }
+            catch { }
             throw;
         }
     }
@@ -298,14 +310,34 @@ internal sealed class OwnedDialogWindow : Window
         Close();
     }
 
-    private void OwnedDialogWindow_Closed(object sender, WindowEventArgs args)
+    private void AppWindow_Closing(AppWindow sender, AppWindowClosingEventArgs args)
     {
         try { _backdrop.DetachAndClose(); }
+        catch (Exception ex)
+        {
+            args.Cancel = true;
+            AppLogger.Error("Cannot close dialog backdrop safely.", ex);
+        }
+    }
+
+    private void OwnedDialogWindow_Closed(object sender, WindowEventArgs args)
+    {
+        CleanupResources();
+        _completion.TrySetResult(_accepted);
+    }
+
+    private void CleanupResources()
+    {
+        if (_cleanedUp) return;
+        _cleanedUp = true;
+        try { _backdrop.DetachAndClose(); }
         catch (Exception ex) { AppLogger.Error("Dialog backdrop close failed.", ex); }
+        _appWindow.Closing -= AppWindow_Closing;
+        Closed -= OwnedDialogWindow_Closed;
+        _root.KeyDown -= Root_KeyDown;
         _host.ThemeChanged -= Host_ThemeChanged;
         _surface.Dispose();
         RestoreOwner();
-        _completion.TrySetResult(_accepted);
     }
 
     private void ApplyTheme()
@@ -317,7 +349,10 @@ internal sealed class OwnedDialogWindow : Window
         _surface.SetTheme(theme, useEffects);
     }
 
-    private void Host_ThemeChanged(object? sender, EventArgs e) => ApplyTheme();
+    private void Host_ThemeChanged(ThemeTarget? target)
+    {
+        if (target == ThemeTarget.Organizer) ApplyTheme();
+    }
 
     private void RestoreOwner()
     {

@@ -13,30 +13,35 @@ public static class DropValidator
     public static DropValidationResult ValidateBatch(
         IEnumerable<string> sourcePaths,
         string itemsRoot,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ValidateBatch(sourcePaths, itemsRoot, cancellationToken, out _);
+
+    internal static DropValidationResult ValidateBatch(
+        IEnumerable<string> sourcePaths,
+        string itemsRoot,
+        CancellationToken cancellationToken,
+        out List<string> normalizedSources)
     {
         string normalizedRoot = Path.GetFullPath(itemsRoot).TrimEnd(Path.DirectorySeparatorChar);
-        string[] paths = sourcePaths.Where(path => !string.IsNullOrWhiteSpace(path)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var errors = new List<string>();
+        normalizedSources = [];
 
-        if (paths.Length == 0)
+        foreach (string source in sourcePaths)
         {
-            errors.Add(AppStrings.Get("NoImportableItems"));
-        }
-
-        foreach (string source in paths)
-        {
+            if (string.IsNullOrWhiteSpace(source)) continue;
             cancellationToken.ThrowIfCancellationRequested();
             string fullPath;
             try
             {
-                fullPath = Path.GetFullPath(source);
+                fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
             }
             catch
             {
-                errors.Add(AppStrings.Format("InvalidPathFormat", source));
+                if (seen.Add(source)) errors.Add(AppStrings.Format("InvalidPathFormat", source));
                 continue;
             }
+            if (!seen.Add(fullPath)) continue;
 
             bool isDirectory = Directory.Exists(fullPath);
             bool isFile = File.Exists(fullPath);
@@ -77,9 +82,10 @@ public static class DropValidator
                 errors.Add(AppStrings.Format("RecursiveImportFormat", Path.GetFileName(fullPath)));
                 continue;
             }
-
+            normalizedSources.Add(fullPath);
         }
 
+        if (normalizedSources.Count == 0 && errors.Count == 0) errors.Add(AppStrings.Get("NoImportableItems"));
         return errors.Count == 0 ? DropValidationResult.Success : new(false, errors);
     }
 
@@ -91,39 +97,23 @@ public static class DropValidator
             return true;
         }
 
-        string extension = Path.GetExtension(path);
-        if (extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase))
-        {
-            kind = WidgetItemKind.Shortcut;
-            return true;
-        }
-
-        if (extension.Equals(".url", StringComparison.OrdinalIgnoreCase))
-        {
-            kind = WidgetItemKind.InternetShortcut;
-            return true;
-        }
-
-        if (extension.Equals(".tucknote", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
-        {
-            kind = WidgetItemKind.PortableNote;
-            return true;
-        }
-
-        if (extension.Equals(".tucktodo", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
-        {
-            kind = WidgetItemKind.PortableTodo;
-            return true;
-        }
-
-        if (File.Exists(path))
-        {
-            kind = WidgetItemKind.File;
-            return true;
-        }
+        kind = GetFileKind(Path.GetExtension(path.AsSpan()));
+        if (kind is WidgetItemKind.Shortcut or WidgetItemKind.InternetShortcut || File.Exists(path)) return true;
 
         kind = default;
         return false;
+    }
+
+    internal static WidgetItemKind GetEnumeratedKind(string name, bool isDirectory) =>
+        isDirectory ? WidgetItemKind.Folder : GetFileKind(Path.GetExtension(name.AsSpan()));
+
+    private static WidgetItemKind GetFileKind(ReadOnlySpan<char> extension)
+    {
+        if (extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase)) return WidgetItemKind.Shortcut;
+        if (extension.Equals(".url", StringComparison.OrdinalIgnoreCase)) return WidgetItemKind.InternetShortcut;
+        if (extension.Equals(".tucknote", StringComparison.OrdinalIgnoreCase)) return WidgetItemKind.PortableNote;
+        if (extension.Equals(".tucktodo", StringComparison.OrdinalIgnoreCase)) return WidgetItemKind.PortableTodo;
+        return WidgetItemKind.File;
     }
 
     public static bool IsExecutable(string path) => File.Exists(path) && Path.GetExtension(path).ToLowerInvariant() is ".exe" or ".com" or ".scr";

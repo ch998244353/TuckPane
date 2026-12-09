@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.Numerics;
 using TuckPane.Controls;
 using TuckPane.Core;
 using TuckPane.Models;
@@ -36,17 +35,26 @@ public sealed partial class ConsoleWindow : Window
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _uniformCompactScaleSaveTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _nameScaleSaveTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _errorInfoBarTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _idleReclaimTimer;
+    private readonly SecondaryWindowIdleTracker _idleTracker = new();
+    private long _idleReclaimGeneration;
+    private long _showRequestVersion;
     private AppWindow? _appWindow;
     private Task<bool>? _manageSaveTask;
     private long _manageSaveVersion;
     private long _manageChangeVersion;
     private long _savedManageChangeVersion;
     private NativeWindowChromeController? _chrome;
-    private readonly ThemeBackdrop _themeBackdrop = new(ThemeTarget.Settings, "settings");
-    private readonly ThemeSurface _themeSurface;
-    private readonly ThemeEdgeSurface _settingsEdgeSurface;
     private XamlRoot? _consoleXamlRoot;
+    private bool _applyingThemeLocally;
+    private readonly SolidColorBrush _minimizeBackgroundBrush = new(Colors.Transparent);
+    private readonly SolidColorBrush _minimizeForegroundBrush = new(Colors.Black);
+    private readonly SolidColorBrush _closeBackgroundBrush = new(Colors.Transparent);
+    private readonly SolidColorBrush _closeForegroundBrush = new(Colors.White);
     private bool _closingPermanently;
+    private bool _restoringPlacement;
+    private long _restorePlacementVersion;
+    private bool _placementOnFallbackDisplay;
     private bool _componentReady;
     private bool _initialized;
     private bool _loadingEditor;
@@ -76,9 +84,11 @@ public sealed partial class ConsoleWindow : Window
     private bool _uniformCompactScaleApplyScheduled;
     private int _pendingUniformCompactScaleModes;
     private Guid? _selectedId;
+    private Guid? _deferredSelection;
+    private bool _refreshWhenShown;
     private OrganizerDefinition? _editing;
     private OrganizerVisualChange _pendingVisualChanges;
-    private CancellationTokenSource? _pageTransition;
+    private Visual? _fadingSettingsPage;
     private string _defaultAddName = string.Empty;
     private Guid _addOrganizerId = Guid.NewGuid();
     private string? _addStoragePath;
@@ -101,90 +111,101 @@ public sealed partial class ConsoleWindow : Window
     public ConsoleWindow(AppHost host)
     {
         _host = host;
-        InitializeComponent();
-        InitializeMaterialControls();
-        SystemBackdrop = new TransparentWindowBackdrop();
-        _themeBackdrop.Attach(ConsoleSurfaceHost);
-        _themeSurface = new ThemeSurface(ConsoleSurfaceHost);
-        _settingsEdgeSurface = new ThemeEdgeSurface(SettingsEdgeOverlay);
-        ConsoleSurfaceHost.CornerRadius = new CornerRadius(0);
-        ConsoleContentLayer.Loaded += ConsoleContentLayer_Loaded;
-        ConsoleContentLayer.SizeChanged += ConsoleContentLayer_SizeChanged;
-        _errorInfoBarTimer = DispatcherQueue.CreateTimer();
-        _errorInfoBarTimer.Interval = TimeSpan.FromSeconds(3);
-        _errorInfoBarTimer.IsRepeating = false;
-        _errorInfoBarTimer.Tick += (_, _) =>
+        try
         {
-            if (ConsoleInfoBar.Severity == InfoBarSeverity.Error) ConsoleInfoBar.IsOpen = false;
-        };
-        _host.ThemeChanged += Host_ThemeChanged;
-        _accessibilitySubscription = OptionalEventSubscription.TryCreate(
-            () => _accessibilitySettings.HighContrastChanged += SettingsHighContrastChanged,
-            () => _accessibilitySettings.HighContrastChanged -= SettingsHighContrastChanged,
-            ex => AppLogger.Error("高对比度事件不可用；将在设置窗口激活时检查外观。", ex));
-        ExtendsContentIntoTitleBar = true;
-        SetTitleBar(TitleBarDragRegion);
-        _componentReady = true;
-        InitializeUnifiedExpandedControls();
-        _defaultAddName = AppStrings.DefaultOrganizerName;
-        _loadingDefaultName = true;
-        AddNameBox.Text = _defaultAddName;
-        _loadingDefaultName = false;
-        UpdateAddStoragePath();
-        UpdateDefaultStorageDirectory();
-        ApplyLanguage();
-        _savedOrganizerTheme = _host.State.GlobalSettings.GetTheme(ThemeTarget.Organizer);
-        _savedStationTheme = _host.State.GlobalSettings.GetTheme(ThemeTarget.Station);
-        _savedDockTheme = _host.State.GlobalSettings.GetTheme(ThemeTarget.Dock);
-        ApplyTheme();
-        _placementTimer = DispatcherQueue.CreateTimer();
-        _placementTimer.Interval = TimeSpan.FromMilliseconds(450);
-        _placementTimer.IsRepeating = false;
-        _placementTimer.Tick += PlacementTimer_Tick;
-        _themeSaveTimer = DispatcherQueue.CreateTimer();
-        _themeSaveTimer.Interval = TimeSpan.FromMilliseconds(300);
-        _themeSaveTimer.IsRepeating = false;
-        _themeSaveTimer.Tick += ThemeSaveTimer_Tick;
-        _stateSaveTimer = DispatcherQueue.CreateTimer();
-        _stateSaveTimer.Interval = TimeSpan.FromMilliseconds(400);
-        _stateSaveTimer.IsRepeating = false;
-        _stateSaveTimer.Tick += StateSaveTimer_Tick;
-        _savedHoverExpandDelayMs = _host.State.GlobalSettings.HoverExpandDelayMs;
-        _savedPointerLeaveCollapseDelayMs = _host.State.GlobalSettings.PointerLeaveCollapseDelayMs;
-        _savedStationPointerLeaveCollapseDelayMs = _host.State.GlobalSettings.StationPointerLeaveCollapseDelayMs;
-        _savedStationActivationDistanceDip = _host.State.GlobalSettings.StationActivationDistanceDip;
-        _savedStationHoverExpandDelayMs = _host.State.GlobalSettings.StationHoverExpandDelayMs;
-        _hoverDelaySaveTimer = DispatcherQueue.CreateTimer();
-        _hoverDelaySaveTimer.Interval = TimeSpan.FromMilliseconds(300);
-        _hoverDelaySaveTimer.IsRepeating = false;
-        _hoverDelaySaveTimer.Tick += HoverDelaySaveTimer_Tick;
-        _savedUniformFloatingCompactScale = _host.State.GlobalSettings.UniformFloatingCompactScale;
-        _savedUniformPositionedCompactScale = _host.State.GlobalSettings.UniformPositionedCompactScale;
-        _uniformCompactScaleSaveTimer = DispatcherQueue.CreateTimer();
-        _uniformCompactScaleSaveTimer.Interval = TimeSpan.FromMilliseconds(300);
-        _uniformCompactScaleSaveTimer.IsRepeating = false;
-        _uniformCompactScaleSaveTimer.Tick += UniformCompactScaleSaveTimer_Tick;
-        CaptureSavedNameScales();
-        _nameScaleSaveTimer = DispatcherQueue.CreateTimer();
-        _nameScaleSaveTimer.Interval = TimeSpan.FromMilliseconds(300);
-        _nameScaleSaveTimer.IsRepeating = false;
-        _nameScaleSaveTimer.Tick += NameScaleSaveTimer_Tick;
-        InitializeHoverMagnificationSliders();
-        InitializeSliderCompletion();
-        UpdateRememberExpandedOrganizerPositionToggle();
-        UpdateUniformCompactScaleControls();
-        UpdateNameScaleControls();
-        UpdateHoverDelayControls();
-        RootNavigation.SelectedItem = ManageNavItem;
-        InitializeUpdates();
+            InitializeComponent();
+            InitializeMaterialControls();
+            ConsoleSurfaceHost.Visibility = Visibility.Collapsed;
+            SettingsEdgeOverlay.Visibility = Visibility.Collapsed;
+            ConsoleContentLayer.Loaded += ConsoleContentLayer_Loaded;
+            ConsoleContentLayer.SizeChanged += ConsoleContentLayer_SizeChanged;
+            _errorInfoBarTimer = DispatcherQueue.CreateTimer();
+            _errorInfoBarTimer.Interval = TimeSpan.FromSeconds(3);
+            _errorInfoBarTimer.IsRepeating = false;
+            _errorInfoBarTimer.Tick += (_, _) =>
+            {
+                if (ConsoleInfoBar.Severity == InfoBarSeverity.Error) ConsoleInfoBar.IsOpen = false;
+            };
+            _idleReclaimTimer = DispatcherQueue.CreateTimer();
+            _idleReclaimTimer.Interval = SecondaryWindowIdleTracker.DefaultIdleTimeout;
+            _idleReclaimTimer.IsRepeating = false;
+            _idleReclaimTimer.Tick += IdleReclaimTimer_Tick;
+            _host.ThemeChanged += Host_ThemeChanged;
+            _accessibilitySubscription = OptionalEventSubscription.TryCreate(
+                () => _accessibilitySettings.HighContrastChanged += SettingsHighContrastChanged,
+                () => _accessibilitySettings.HighContrastChanged -= SettingsHighContrastChanged,
+                ex => AppLogger.Error("高对比度事件不可用；将在设置窗口激活时检查外观。", ex));
+            ExtendsContentIntoTitleBar = true;
+            SetTitleBar(TitleBarDragRegion);
+            _componentReady = true;
+            InitializeUnifiedExpandedControls();
+            _defaultAddName = AppStrings.DefaultOrganizerName;
+            _loadingDefaultName = true;
+            AddNameBox.Text = _defaultAddName;
+            _loadingDefaultName = false;
+            UpdateAddStoragePath();
+            UpdateDefaultStorageDirectory();
+            ApplyLanguage();
+            _savedOrganizerTheme = _host.State.GlobalSettings.GetTheme(ThemeTarget.Organizer);
+            _savedStationTheme = _host.State.GlobalSettings.GetTheme(ThemeTarget.Station);
+            _savedDockTheme = _host.State.GlobalSettings.GetTheme(ThemeTarget.Dock);
+            ApplyTheme();
+            _placementTimer = DispatcherQueue.CreateTimer();
+            _placementTimer.Interval = TimeSpan.FromMilliseconds(450);
+            _placementTimer.IsRepeating = false;
+            _placementTimer.Tick += PlacementTimer_Tick;
+            _themeSaveTimer = DispatcherQueue.CreateTimer();
+            _themeSaveTimer.Interval = TimeSpan.FromMilliseconds(300);
+            _themeSaveTimer.IsRepeating = false;
+            _themeSaveTimer.Tick += ThemeSaveTimer_Tick;
+            _stateSaveTimer = DispatcherQueue.CreateTimer();
+            _stateSaveTimer.Interval = TimeSpan.FromMilliseconds(400);
+            _stateSaveTimer.IsRepeating = false;
+            _stateSaveTimer.Tick += StateSaveTimer_Tick;
+            _savedHoverExpandDelayMs = _host.State.GlobalSettings.HoverExpandDelayMs;
+            _savedPointerLeaveCollapseDelayMs = _host.State.GlobalSettings.PointerLeaveCollapseDelayMs;
+            _savedStationPointerLeaveCollapseDelayMs = _host.State.GlobalSettings.StationPointerLeaveCollapseDelayMs;
+            _savedStationActivationDistanceDip = _host.State.GlobalSettings.StationActivationDistanceDip;
+            _savedStationHoverExpandDelayMs = _host.State.GlobalSettings.StationHoverExpandDelayMs;
+            _hoverDelaySaveTimer = DispatcherQueue.CreateTimer();
+            _hoverDelaySaveTimer.Interval = TimeSpan.FromMilliseconds(300);
+            _hoverDelaySaveTimer.IsRepeating = false;
+            _hoverDelaySaveTimer.Tick += HoverDelaySaveTimer_Tick;
+            _savedUniformFloatingCompactScale = _host.State.GlobalSettings.UniformFloatingCompactScale;
+            _savedUniformPositionedCompactScale = _host.State.GlobalSettings.UniformPositionedCompactScale;
+            _uniformCompactScaleSaveTimer = DispatcherQueue.CreateTimer();
+            _uniformCompactScaleSaveTimer.Interval = TimeSpan.FromMilliseconds(300);
+            _uniformCompactScaleSaveTimer.IsRepeating = false;
+            _uniformCompactScaleSaveTimer.Tick += UniformCompactScaleSaveTimer_Tick;
+            CaptureSavedNameScales();
+            _nameScaleSaveTimer = DispatcherQueue.CreateTimer();
+            _nameScaleSaveTimer.Interval = TimeSpan.FromMilliseconds(300);
+            _nameScaleSaveTimer.IsRepeating = false;
+            _nameScaleSaveTimer.Tick += NameScaleSaveTimer_Tick;
+            InitializeHoverMagnificationSliders();
+            InitializeSliderCompletion();
+            UpdateRememberExpandedOrganizerPositionToggle();
+            UpdateUniformCompactScaleControls();
+            UpdateNameScaleControls();
+            UpdateHoverDelayControls();
+            RootNavigation.SelectedItem = ManageNavItem;
+            InitializeUpdates();
+        }
+        catch
+        {
+            CloseFailedConstruction();
+            throw;
+        }
     }
 
     public IntPtr Hwnd { get; private set; }
+    internal Guid? SelectedOrganizerId => _selectedId;
 
     public void InitializeHostWindow()
     {
         if (_initialized) return;
         _initialized = true;
+        Closed += ConsoleWindow_Closed;
         Hwnd = WindowNative.GetWindowHandle(this);
         _appWindow = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(Hwnd));
         if (_appWindow.Presenter is OverlappedPresenter presenter)
@@ -205,7 +226,6 @@ public sealed partial class ConsoleWindow : Window
                 UpdateManageListItemSurfaces();
             }));
         Activated += ConsoleWindow_Activated;
-        Closed += ConsoleWindow_Closed;
         ApplyNativeWindowChrome();
         RestorePlacement();
         _appWindow.Changed += AppWindow_Changed;
@@ -217,21 +237,26 @@ public sealed partial class ConsoleWindow : Window
         ConsoleRoot.RequestedTheme = ElementTheme.Light;
         ApplyConsoleSurfacePalette();
         Color background = GetSurfaceBrush("ConsolePageSurfaceBrush").Color;
-        ThemeValues theme = new(ToArgb(background), 0, BlurStrength: 0, SolidColorMode: true, SolidOpacity: 1);
-        // Fill the full client area; DWM owns the one external rounded outline.
-        // An independent 18-DIP transparent cutout exposed a gap inside that frame.
-        ConsoleRoot.Background = new SolidColorBrush(background);
-        const bool useEffects = false;
-        _themeBackdrop.SetTheme(theme, useEffects);
-        _themeSurface.SetTheme(theme, useEffects);
-        _settingsEdgeSurface.SetTheme(theme, useEffects);
-        _settingsEdgeSurface.SetEnabled(false);
+        // Fill the full client area directly; DWM owns the one external rounded outline.
+        if (ConsoleRoot.Background is SolidColorBrush existing) existing.Color = background;
+        else ConsoleRoot.Background = new SolidColorBrush(background);
         UpdateConsoleSurfaceGeometry();
         ApplyNativeWindowChrome(refreshFrame: true);
         UpdateThemeControls();
     }
 
     public void RefreshAll(Guid? selectId = null)
+    {
+        if (!NativeMethods.IsWindowVisible(Hwnd))
+        {
+            _refreshWhenShown = true;
+            _deferredSelection = selectId ?? _deferredSelection;
+            return;
+        }
+        RefreshVisibleSettings(selectId);
+    }
+
+    private void RefreshVisibleSettings(Guid? selectId)
     {
         UpdateUnifiedExpandedControls();
         UpdateThemeControls();
@@ -259,12 +284,12 @@ public sealed partial class ConsoleWindow : Window
     public void ApplyLanguage()
     {
         if (!_componentReady) return;
-        bool replaceDefaultName = !_addNameWasEdited;
+        bool replaceDefaultName = !_addNameWasEdited && string.IsNullOrWhiteSpace(_addStoragePath);
         _defaultAddName = AppStrings.DefaultOrganizerName;
         if (replaceDefaultName)
         {
             _loadingDefaultName = true;
-            AddNameBox.Text = _defaultAddName;
+            AddNameBox.Text = AddedPlacementMode == OrganizerPlacementMode.Dock ? AppStrings.Get("NavDocks") : _defaultAddName;
             _loadingDefaultName = false;
         }
 
@@ -338,13 +363,65 @@ public sealed partial class ConsoleWindow : Window
 
     private async Task HideToTrayAsync()
     {
+        long showRequestVersion = _showRequestVersion;
+        await FlushPendingPlacementAsync();
         if (!await FlushPendingSliderSavesAsync()) return;
         if (!await FlushPendingManageChangesAsync()) return;
+        if (_closingPermanently || showRequestVersion != _showRequestVersion) return;
         ++_settingsViewVersion;
         _creationSession.Close();
         LeaveCreationEditor();
+        StopSettingsPageFade();
         _appWindow?.Hide();
         UpdateMaterialVisibility(false);
+        ScheduleIdleReclaim();
+    }
+
+    private void ScheduleIdleReclaim()
+    {
+        if (_closingPermanently || NativeMethods.IsWindowVisible(Hwnd)) return;
+        _idleReclaimGeneration = _idleTracker.MarkHiddenEligible(Environment.TickCount64);
+        _idleReclaimTimer.Stop();
+        _idleReclaimTimer.Interval = SecondaryWindowIdleTracker.DefaultIdleTimeout;
+        _idleReclaimTimer.Start();
+    }
+
+    private void CancelIdleReclaim()
+    {
+        _idleTracker.Cancel();
+        _idleReclaimTimer.Stop();
+    }
+
+    private bool HasPendingUnsavedWork() =>
+        _placementTimer.IsRunning ||
+        _themeSaveTimer.IsRunning ||
+        _stateSaveTimer.IsRunning ||
+        _hoverDelaySaveTimer.IsRunning ||
+        _uniformCompactScaleSaveTimer.IsRunning ||
+        _nameScaleSaveTimer.IsRunning ||
+        _hoverMagnificationSaveTimer?.IsRunning == true ||
+        _unifiedExpandedSaveTimer?.IsRunning == true ||
+        _unifiedExpandedDirty ||
+        _unifiedExpandedSaveTask is { IsCompleted: false } ||
+        _manageChangeVersion > _savedManageChangeVersion ||
+        _manageSaveTask is { IsCompleted: false } ||
+        _exportingDiagnostics ||
+        _deleteDialogOpen ||
+        _host.TransferQueue.IsActive;
+
+    private void IdleReclaimTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    {
+        if (_closingPermanently || NativeMethods.IsWindowVisible(Hwnd)) return;
+        if (HasPendingUnsavedWork())
+        {
+            ScheduleIdleReclaim();
+            return;
+        }
+        if (!_idleTracker.ShouldReclaim(_idleReclaimGeneration, Environment.TickCount64, SecondaryWindowIdleTracker.DefaultIdleTimeout))
+        {
+            return;
+        }
+        _host.ReclaimConsoleWindow(this);
     }
 
     private void ConsoleMinimizeButton_Click(object sender, RoutedEventArgs e)
@@ -369,10 +446,14 @@ public sealed partial class ConsoleWindow : Window
     private void SetMinimizeButtonState(bool hovered = true, bool pressed = false)
     {
         Color foreground = ((SolidColorBrush)ConsoleRoot.Resources["ConsolePrimaryTextBrush"]).Color;
-        ConsoleMinimizeButton.Background = new SolidColorBrush(hovered
+        _minimizeBackgroundBrush.Color = hovered
             ? ColorHelper.FromArgb(pressed ? (byte)42 : (byte)24, foreground.R, foreground.G, foreground.B)
-            : Colors.Transparent);
-        ConsoleMinimizeButton.Foreground = new SolidColorBrush(foreground);
+            : Colors.Transparent;
+        _minimizeForegroundBrush.Color = foreground;
+        if (!ReferenceEquals(ConsoleMinimizeButton.Background, _minimizeBackgroundBrush))
+            ConsoleMinimizeButton.Background = _minimizeBackgroundBrush;
+        if (!ReferenceEquals(ConsoleMinimizeButton.Foreground, _minimizeForegroundBrush))
+            ConsoleMinimizeButton.Foreground = _minimizeForegroundBrush;
     }
 
     private void ConsoleCloseButton_PointerEntered(object sender, PointerRoutedEventArgs e) =>
@@ -389,38 +470,88 @@ public sealed partial class ConsoleWindow : Window
 
     private void SetCloseButtonState(bool hovered, bool pressed)
     {
-        bool highContrast = new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast;
-        ConsoleCloseButton.Background = new SolidColorBrush(hovered
+        bool highContrast = _accessibilitySettings.HighContrast;
+        _closeBackgroundBrush.Color = hovered
             ? highContrast
                 ? _uiSettings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Accent)
                 : pressed ? ColorHelper.FromArgb(255, 164, 38, 25) : ColorHelper.FromArgb(255, 196, 43, 28)
-            : Colors.Transparent);
-        ConsoleCloseButton.Foreground = hovered
-            ? new SolidColorBrush(highContrast
+            : Colors.Transparent;
+        if (!ReferenceEquals(ConsoleCloseButton.Background, _closeBackgroundBrush))
+            ConsoleCloseButton.Background = _closeBackgroundBrush;
+        if (hovered)
+        {
+            _closeForegroundBrush.Color = highContrast
                 ? _uiSettings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Background)
-                : Colors.White)
-            : (Brush)ConsoleRoot.Resources["ConsolePrimaryTextBrush"];
+                : Colors.White;
+            if (!ReferenceEquals(ConsoleCloseButton.Foreground, _closeForegroundBrush))
+                ConsoleCloseButton.Foreground = _closeForegroundBrush;
+        }
+        else
+        {
+            ConsoleCloseButton.Foreground = (Brush)ConsoleRoot.Resources["ConsolePrimaryTextBrush"];
+        }
     }
 
     public void ShowAndActivate(Guid? organizerId = null)
     {
-        ++_settingsViewVersion;
-        CaptureCreationDraft();
-        LeaveCreationEditor();
+        ++_showRequestVersion;
+        CancelIdleReclaim();
+        bool reuseVisiblePage = organizerId is null && NativeMethods.IsWindowVisible(Hwnd) && !_refreshWhenShown;
+        if (!reuseVisiblePage)
+        {
+            ++_settingsViewVersion;
+            CaptureCreationDraft();
+            LeaveCreationEditor();
+        }
+        if (_appWindow?.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
+            presenter.Restore();
         _appWindow?.Show();
         Activate();
         _ = NativeMethods.SetForegroundWindow(Hwnd);
-        SelectManageCategory(organizerId ?? _selectedId);
+        if (reuseVisiblePage) return;
+        Guid? selection = organizerId ?? _deferredSelection ?? _selectedId;
+        _deferredSelection = null;
+        SelectManageCategory(selection);
         ShowPage(ManagePage);
-        PopulateManageList(organizerId ?? _selectedId);
+        if (_refreshWhenShown)
+        {
+            _refreshWhenShown = false;
+            RefreshVisibleSettings(selection);
+        }
+        else PopulateManageList(selection);
     }
 
     public void ClosePermanently()
     {
-        _themeBackdrop.DetachAndClose();
+        CancelIdleReclaim();
         _closingPermanently = true;
         Close();
     }
+
+    private void CloseFailedConstruction()
+    {
+        _closingPermanently = true;
+        try
+        {
+            DetachSettingsSubscriptions();
+        }
+        catch (Exception ex) { AppLogger.Error("Failed to release Settings initialization resources.", ex); }
+        try { Close(); }
+        catch (Exception ex) { AppLogger.Error("Failed to close an unfinished Settings window.", ex); }
+    }
+
+    private void DetachSettingsSubscriptions()
+    {
+        _host.ThemeChanged -= Host_ThemeChanged;
+        _host.Updates.Changed -= UpdatesChanged;
+        _materialEffectsSubscription?.Dispose();
+        _accessibilitySubscription?.Dispose();
+    }
+
+    internal bool CanShowExitConfirmation =>
+        _appWindow is { IsVisible: true } window &&
+        window.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized } &&
+        ConsoleRoot.XamlRoot is not null;
 
     public async Task<bool> ConfirmCancelTransferAndExitAsync()
     {
@@ -457,6 +588,12 @@ public sealed partial class ConsoleWindow : Window
 
     private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
     {
+        if (_restoringPlacement || _closingPermanently ||
+            !NativeMethods.IsWindowVisible(Hwnd) ||
+            sender.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored })
+        {
+            return;
+        }
         if (args.DidSizeChange)
         {
             DisplayInfo display = DisplayPlacementService.ForBounds(new NativeMethods.RECT
@@ -472,13 +609,13 @@ public sealed partial class ConsoleWindow : Window
             {
                 sender.Resize(new SizeInt32(Math.Max(minimumWidth, sender.Size.Width), Math.Max(minimumHeight, sender.Size.Height)));
             }
+            ApplyNativeWindowChrome();
         }
         if (args.DidPositionChange || args.DidSizeChange)
         {
             _placementTimer.Stop();
             _placementTimer.Start();
         }
-        ApplyNativeWindowChrome();
     }
 
     private void ConsoleWindow_Activated(object sender, WindowActivatedEventArgs args)
@@ -494,16 +631,28 @@ public sealed partial class ConsoleWindow : Window
 
     private void ConsoleWindow_Closed(object sender, WindowEventArgs args)
     {
+        StopSettingsPageFade();
+        if (_runtimeApplyScheduled)
+        {
+            CompositionTarget.Rendering -= ApplyPendingRuntimeChanges;
+            _runtimeApplyScheduled = false;
+        }
+        if (_uniformCompactScaleApplyScheduled)
+        {
+            CompositionTarget.Rendering -= ApplyPendingUniformCompactScaleChanges;
+            _uniformCompactScaleApplyScheduled = false;
+        }
+        if (_appWindow is not null)
+        {
+            _appWindow.Changed -= AppWindow_Changed;
+            _appWindow.Closing -= AppWindow_Closing;
+        }
         ConsoleContentLayer.Loaded -= ConsoleContentLayer_Loaded;
         ConsoleContentLayer.SizeChanged -= ConsoleContentLayer_SizeChanged;
         AttachConsoleXamlRoot(null);
-        try { _themeBackdrop.DetachAndClose(); }
-        catch (Exception ex) { AppLogger.Error("Console backdrop close failed.", ex); }
-        _host.ThemeChanged -= Host_ThemeChanged;
-        _materialEffectsSubscription?.Dispose();
+        DetachSettingsSubscriptions();
         _materialPageVisible = false;
         ReleaseMaterialPreviews();
-        _accessibilitySubscription?.Dispose();
         foreach (var (row, token) in _settingRowVisibilityTokens)
             row.UnregisterPropertyChangedCallback(UIElement.VisibilityProperty, token);
         _settingRowVisibilityTokens.Clear();
@@ -513,9 +662,10 @@ public sealed partial class ConsoleWindow : Window
         _hoverDelaySaveTimer.Stop();
         _uniformCompactScaleSaveTimer.Stop();
         _nameScaleSaveTimer.Stop();
-        _themeSurface.Dispose();
+        _errorInfoBarTimer.Stop();
+        CancelIdleReclaim();
+        _idleReclaimTimer.Tick -= IdleReclaimTimer_Tick;
         _hoverMagnificationSaveTimer?.Stop();
-        _settingsEdgeSurface.Dispose();
         Activated -= ConsoleWindow_Activated;
         Closed -= ConsoleWindow_Closed;
         _chrome?.Dispose();
@@ -543,9 +693,6 @@ public sealed partial class ConsoleWindow : Window
     private void UpdateConsoleSurfaceGeometry()
     {
         if (!ConsoleContentLayer.IsLoaded) return;
-        ConsoleSurfaceHost.CornerRadius = new CornerRadius(0);
-        _themeSurface.SetCornerRadius(0);
-        _settingsEdgeSurface.SetCornerRadius(0);
         ElementCompositionPreview.GetElementVisual(ConsoleContentLayer).Clip = null;
         // Includes monitor DPI changes. No extra XAML alpha edge is introduced.
         _chrome?.QueueApply();
@@ -655,21 +802,75 @@ public sealed partial class ConsoleWindow : Window
     {
         if (_appWindow is null) return;
         ConsolePlacement? saved = _host.State.ConsolePlacement;
-        IReadOnlyList<DisplayInfo> displays = DisplayPlacementService.GetDisplays();
-        DisplayInfo display = displays.FirstOrDefault(item => string.Equals(item.Device, saved?.MonitorDevice, StringComparison.OrdinalIgnoreCase))
-            ?? displays.FirstOrDefault(item => item.Monitor.Left == 0 && item.Monitor.Top == 0)
-            ?? displays.First();
+        if (saved is not null && !StateStore.IsValidConsolePlacement(saved))
+        {
+            saved = null;
+        }
+        DisplayInfo display = DisplayPlacementService.ResolveDisplay(saved?.MonitorId, saved?.MonitorDevice, out bool isFallback);
+        _placementOnFallbackDisplay = isFallback;
+        if (saved is not null)
+        {
+            DisplayPlacementService.BackfillMonitorIdentity(saved, display, isFallback);
+        }
         int width = (int)Math.Round(Math.Max(860, saved?.WidthDip ?? 960) * display.Scale);
         int height = (int)Math.Round(Math.Max(600, saved?.HeightDip ?? 680) * display.Scale);
         int x = saved is null ? display.Work.Left + (display.Work.Width - width) / 2 : display.Work.Left + (int)Math.Round(saved.XDip * display.Scale);
         int y = saved is null ? display.Work.Top + (display.Work.Height - height) / 2 : display.Work.Top + (int)Math.Round(saved.YDip * display.Scale);
-        NativeMethods.RECT bounds = DisplayPlacementService.Clamp(new NativeMethods.RECT { Left = x, Top = y, Right = x + width, Bottom = y + height }, display.Work);
+        NativeMethods.RECT bounds = DisplayPlacementService.ClampOverlappedWindow(
+            new NativeMethods.RECT { Left = x, Top = y, Right = x + width, Bottom = y + height },
+            display.Work,
+            DisplayPlacementService.TryGetOverlappedFrameInsets(Hwnd, display.Scale));
+        _restoringPlacement = true;
+        long restoreVersion = ++_restorePlacementVersion;
         _appWindow.MoveAndResize(new RectInt32(bounds.Left, bounds.Top, bounds.Width, bounds.Height));
+        if (!DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_restorePlacementVersion == restoreVersion) _restoringPlacement = false;
+            }))
+        {
+            _restoringPlacement = false;
+        }
     }
 
-    private async Task SavePlacementAsync()
+    internal void HandleDisplayTopologyChanged()
     {
-        if (_appWindow is null || _closingPermanently) return;
+        if (_closingPermanently || _appWindow is null) return;
+        ConsolePlacement? saved = _host.State.ConsolePlacement;
+        if (saved is null || !StateStore.IsValidConsolePlacement(saved)) return;
+        _ = DisplayPlacementService.ResolveDisplay(saved.MonitorId, saved.MonitorDevice, out bool isFallback);
+        if (isFallback)
+        {
+            _placementOnFallbackDisplay = true;
+            return;
+        }
+        if (_placementOnFallbackDisplay)
+        {
+            RestorePlacement();
+        }
+    }
+
+    internal async Task FlushPendingPlacementAsync()
+    {
+        if (!_placementTimer.IsRunning) return;
+        _placementTimer.Stop();
+        try { await SavePlacementAsync(); }
+        catch (Exception ex) { AppLogger.Error("无法在退出前保存总控台位置。", ex); }
+    }
+
+    internal void FlushPlacementSync()
+    {
+        if (!_placementTimer.IsRunning) return;
+        _placementTimer.Stop();
+        CapturePlacementInMemory();
+    }
+
+    private bool CapturePlacementInMemory()
+    {
+        if (_appWindow is null || _closingPermanently ||
+            _appWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored })
+        {
+            return false;
+        }
         DisplayInfo display = DisplayPlacementService.ForBounds(new NativeMethods.RECT
         {
             Left = _appWindow.Position.X,
@@ -677,14 +878,24 @@ public sealed partial class ConsoleWindow : Window
             Right = _appWindow.Position.X + _appWindow.Size.Width,
             Bottom = _appWindow.Position.Y + _appWindow.Size.Height
         });
-        _host.State.ConsolePlacement = new ConsolePlacement
+        var candidate = new ConsolePlacement
         {
             MonitorDevice = display.Device,
+            MonitorId = string.IsNullOrWhiteSpace(display.MonitorId) ? null : display.MonitorId,
             XDip = (_appWindow.Position.X - display.Work.Left) / display.Scale,
             YDip = (_appWindow.Position.Y - display.Work.Top) / display.Scale,
             WidthDip = _appWindow.Size.Width / display.Scale,
             HeightDip = _appWindow.Size.Height / display.Scale
         };
+        if (!StateStore.IsValidConsolePlacement(candidate)) return false;
+        _placementOnFallbackDisplay = false;
+        _host.State.ConsolePlacement = candidate;
+        return true;
+    }
+
+    private async Task SavePlacementAsync()
+    {
+        if (!CapturePlacementInMemory()) return;
         await _host.SaveStateAsync();
     }
 
@@ -743,15 +954,22 @@ public sealed partial class ConsoleWindow : Window
             UpdateCreationAvailability();
         }
         // The new category must own the controls before animation makes them interactive.
-        await ShowPageAsync(page);
+        ShowPageWithTransition(page);
     }
 
     private void ShowPage(FrameworkElement page)
     {
+        StopSettingsPageFade();
         foreach (FrameworkElement candidate in new FrameworkElement[] { SystemPage, DisplayPage, MenuPage, InteractionPage, ThemePage, ManagePage, UpdatePage }) candidate.Visibility = ReferenceEquals(candidate, page) ? Visibility.Visible : Visibility.Collapsed;
         UpdateMaterialVisibility(ReferenceEquals(page, ThemePage));
-        page.Opacity = 1;
-        page.Translation = Vector3.Zero;
+    }
+
+    private void StopSettingsPageFade()
+    {
+        if (_fadingSettingsPage is not { } visual) return;
+        _fadingSettingsPage = null;
+        visual.StopAnimation(nameof(Visual.Opacity));
+        visual.Opacity = 1;
     }
 
     private void UpdateStartupToggle()
@@ -1383,37 +1601,26 @@ public sealed partial class ConsoleWindow : Window
         }
     }
 
-    private async Task ShowPageAsync(FrameworkElement page)
+    private void ShowPageWithTransition(FrameworkElement page)
     {
-        _pageTransition?.Cancel();
-        _pageTransition?.Dispose();
-        _pageTransition = new CancellationTokenSource();
-        CancellationToken token = _pageTransition.Token;
+        bool enteringNewPage = page.Visibility != Visibility.Visible;
         ShowPage(page);
-        if (!_host.State.GlobalSettings.ShouldUseCustomAnimations(_uiSettings.AnimationsEnabled)) return;
-        page.Opacity = .01;
-        page.Translation = new Vector3(0, 6, 0);
-        long started = Stopwatch.GetTimestamp();
-        try
-        {
-            while (true)
-            {
-                token.ThrowIfCancellationRequested();
-                double raw = Math.Clamp(Stopwatch.GetElapsedTime(started).TotalMilliseconds / 180, 0, 1);
-                double eased = 1 - Math.Pow(1 - raw, 4);
-                page.Opacity = Math.Max(.01, eased);
-                page.Translation = new Vector3(0, (float)(6 * (1 - eased)), 0);
-                if (raw >= 1) break;
-                await Task.Delay(16, token);
-            }
-        }
-        catch (OperationCanceledException) { }
+        if (!enteringNewPage || !_host.State.GlobalSettings.ShouldUseCustomAnimations(_uiSettings.AnimationsEnabled)) return;
+        Visual visual = ElementCompositionPreview.GetElementVisual(page);
+        var compositor = visual.Compositor;
+        using var ease = compositor.CreateCubicBezierEasingFunction(new(.18f, .72f), new(.32f, 1));
+        using var animation = compositor.CreateScalarKeyFrameAnimation();
+        animation.Duration = TimeSpan.FromMilliseconds(140);
+        animation.InsertKeyFrame(0, .42f);
+        animation.InsertKeyFrame(1, 1, ease);
+        visual.StartAnimation(nameof(Visual.Opacity), animation);
+        _fadingSettingsPage = visual;
     }
 
     private void ThemeColorSwatch_Click(object sender, RoutedEventArgs e)
     {
-        if (!_componentReady || _loadingTheme || sender is not FrameworkElement { Tag: string hex }) return;
-        ApplyThemeChange(colorArgb: ParseThemeColor(hex));
+        if (!_componentReady || _loadingTheme || sender is not ToggleButton { Tag: string hex } button) return;
+        if (!ApplyThemeChange(colorArgb: ParseThemeColor(hex))) button.IsChecked = true;
     }
 
     private void ThemeColorPicker_ColorChanged(ColorPicker sender, ColorChangedEventArgs args)
@@ -1442,11 +1649,11 @@ public sealed partial class ConsoleWindow : Window
     {
         if (!_componentReady || _loadingTheme || sender is not FrameworkElement { Tag: string mode }) return;
         bool transparent = _themeTarget == ThemeTarget.Dock && mode == "Transparent";
-        ApplyThemeChange(solidColorMode: transparent ? null : mode == "Solid", fullyTransparent: transparent);
-        UpdateThemeControls();
+        if (!ApplyThemeChange(solidColorMode: transparent ? null : mode == "Solid", fullyTransparent: transparent))
+            UpdateThemeControls();
     }
 
-    private void ApplyThemeChange(
+    private bool ApplyThemeChange(
         uint? colorArgb = null,
         double? transparency = null,
         double? blurStrength = null,
@@ -1457,18 +1664,38 @@ public sealed partial class ConsoleWindow : Window
     {
         GlobalSettings settings = _host.State.GlobalSettings;
         ThemeValues theme = settings.GetTheme(_themeTarget);
+        bool sliderOnly = colorArgb is null && solidColorMode is null && fullyTransparent is null;
+        _applyingThemeLocally = sliderOnly;
+        try
+        {
+            if (!_host.UpdateGlobalTheme(
+                _themeTarget,
+                colorArgb ?? theme.ColorArgb,
+                transparency ?? theme.Transparency,
+                blurStrength ?? theme.BlurStrength,
+                solidColorMode ?? theme.SolidColorMode,
+                solidOpacity,
+                fullyTransparent,
+                material: material)) return false;
+        }
+        finally
+        {
+            _applyingThemeLocally = false;
+        }
+        if (sliderOnly && _materialPageVisible)
+        {
+            ThemeValues updated = _host.State.GlobalSettings.GetTheme(_themeTarget);
+            _loadingTheme = true;
+            double displayedOpacity = updated.SolidColorMode ? updated.SolidOpacity : updated.Transparency;
+            ThemeTransparencyValue.Text = $"{Math.Round(displayedOpacity * 100):0}%";
+            ThemeBlurStrengthValue.Text = $"{Math.Round(updated.BlurStrength * 100):0}%";
+            UpdateMaterialControls(updated);
+            _loadingTheme = false;
+        }
         _themeSliderSave.Changed();
-        _host.UpdateGlobalTheme(
-            _themeTarget,
-            colorArgb ?? theme.ColorArgb,
-            transparency ?? theme.Transparency,
-            blurStrength ?? theme.BlurStrength,
-            solidColorMode ?? theme.SolidColorMode,
-            solidOpacity,
-            fullyTransparent,
-            material: material);
         _themeSaveTimer.Stop();
         _themeSaveTimer.Start();
+        return true;
     }
 
     private void ThemeTargetButton_Click(object sender, RoutedEventArgs e)
@@ -1529,7 +1756,10 @@ public sealed partial class ConsoleWindow : Window
         return await SaveThemeSlidersAsync();
     }
 
-    private void Host_ThemeChanged(object? sender, EventArgs e) => ApplyTheme();
+    private void Host_ThemeChanged(ThemeTarget? target)
+    {
+        if (!_applyingThemeLocally && _materialPageVisible && (target is null || target == _themeTarget)) UpdateThemeControls();
+    }
 
     private static uint ParseThemeColor(string hex) =>
         0xFF000000 | uint.Parse(hex.AsSpan(1), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
@@ -1551,7 +1781,7 @@ public sealed partial class ConsoleWindow : Window
     private void AddNameBox_TextChanged(object sender, TextChangedEventArgs e)
     {
         if (_componentReady && !_loadingDefaultName) _addNameWasEdited = true;
-        AddControl_Changed(sender, e);
+        if (_componentReady && !_loadingCreation) UpdateAddStoragePath();
     }
 
     private async void ChooseAddStorageButton_Click(object sender, RoutedEventArgs e)
@@ -1573,6 +1803,16 @@ public sealed partial class ConsoleWindow : Window
             if (view != _settingsViewVersion || !_creating) return;
             if (result is null || string.IsNullOrWhiteSpace(result.Path)) return;
             _addStoragePath = _host.ValidateStoragePath(result.Path);
+            if (!_addNameWasEdited && AddedPlacementMode != OrganizerPlacementMode.Station)
+            {
+                string folderName = Path.GetFileName(_addStoragePath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar));
+                if (!string.IsNullOrWhiteSpace(folderName))
+                {
+                    _loadingDefaultName = true;
+                    AddNameBox.Text = folderName;
+                    _loadingDefaultName = false;
+                }
+            }
             UpdateAddStoragePath();
         }
         catch (Exception ex)
@@ -1586,18 +1826,46 @@ public sealed partial class ConsoleWindow : Window
     {
         _addStoragePath = null;
         _addOrganizerId = Guid.NewGuid();
+        if (!_addNameWasEdited && AddedPlacementMode != OrganizerPlacementMode.Station)
+        {
+            _loadingDefaultName = true;
+            AddNameBox.Text = AddedPlacementMode == OrganizerPlacementMode.Dock ? AppStrings.Get("NavDocks") : _defaultAddName;
+            _loadingDefaultName = false;
+        }
         UpdateAddStoragePath();
     }
 
     private void UpdateAddStoragePath()
     {
-        if (AddStoragePathBox is not null)
+        if (AddStoragePathBox is null) return;
+        if (_addStoragePath is not null)
         {
-            string path = _addStoragePath ?? AppPaths.CreateDefaultOrganizerStoragePath(
-                AppPaths.ResolveDefaultStorageDirectory(_host.State.GlobalSettings),
-                _addOrganizerId);
-            AddStoragePathBox.Text = _addStoragePath ?? AppStrings.Format("AutomaticStoragePathFormat", path);
+            AddStoragePathBox.Text = _addStoragePath;
+            return;
         }
+        OrganizerPlacementMode mode = AddedPlacementMode;
+        OrganizerDockEdge edge = (OrganizerDockEdge)Math.Clamp(AddDockEdgeCombo?.SelectedIndex ?? (int)OrganizerDockEdge.Right, 0, 3);
+        string fallbackName = AppPaths.ResolveDefaultOrganizerName(mode, edge);
+        string previewName = mode == OrganizerPlacementMode.Station
+            ? fallbackName
+            : string.IsNullOrWhiteSpace(AddNameBox?.Text) ? fallbackName : AddNameBox.Text.Trim();
+        string path;
+        try
+        {
+            string defaultRoot = AppPaths.ResolveDefaultStorageDirectory(_host.State.GlobalSettings);
+            var occupied = new List<string>(_host.State.Organizers.Count);
+            foreach (OrganizerDefinition organizer in _host.State.Organizers)
+            {
+                try { occupied.Add(AppPaths.ResolveStoragePath(organizer)); }
+                catch { /* Skip malformed legacy storage paths during live preview. */ }
+            }
+            path = AppPaths.CreateDefaultOrganizerStoragePath(defaultRoot, previewName, occupied, fallbackName);
+        }
+        catch
+        {
+            path = Path.Combine(AppPaths.WindowsRoot, AppPaths.SanitizeOrganizerFolderName(previewName, fallbackName));
+        }
+        AddStoragePathBox.Text = AppStrings.Format("AutomaticStoragePathFormat", path);
     }
 
     private void UpdateAddControls()
@@ -1605,7 +1873,7 @@ public sealed partial class ConsoleWindow : Window
         if (!_componentReady || AddRowsCard is null || _adjustingAddControls || _loadingCreation) return;
         _adjustingAddControls = true;
         AddPlacementModeCard.Visibility = _creationCategory == ThemeTarget.Organizer ? Visibility.Visible : Visibility.Collapsed;
-        if (UpdateDockAddControls()) { _adjustingAddControls = false; UpdateCreationAvailability(); return; }
+        if (UpdateDockAddControls()) { _adjustingAddControls = false; UpdateAddStoragePath(); UpdateCreationAvailability(); return; }
         bool positioned = AddedPlacementMode == OrganizerPlacementMode.Positioned;
         bool station = AddedPlacementMode == OrganizerPlacementMode.Station;
         if (station) AddExpansionModeCombo.SelectedIndex = 0;
@@ -1668,27 +1936,37 @@ public sealed partial class ConsoleWindow : Window
         CreateLimitText.Text = station ? AppStrings.Get("StationEdgeOccupiedError") : string.Empty;
         CreateLimitText.Visibility = available ? Visibility.Collapsed : Visibility.Visible;
         _adjustingAddControls = false;
+        UpdateAddStoragePath();
         UpdateCreationAvailability();
     }
 
     private SettingsCreationDraft ReadCreationDraft()
     {
-        bool station = AddedPlacementMode == OrganizerPlacementMode.Station;
+        OrganizerPlacementMode mode = AddedPlacementMode;
+        bool station = mode == OrganizerPlacementMode.Station;
+        OrganizerDockEdge edge = (OrganizerDockEdge)Math.Clamp(AddDockEdgeCombo.SelectedIndex, 0, 3);
+        string defaultName = AppPaths.ResolveDefaultOrganizerName(mode, edge);
+        string selectedDevice = SelectedDisplayDevice(AddDisplayCombo) ?? string.Empty;
+        DisplayInfo selectedDisplay = DisplayPlacementService.GetDisplay(selectedDevice);
         (int rows, int columns) = ReadGridDimensions(AddRowsSlider, AddColumnsSlider, station);
         var definition = new OrganizerDefinition
         {
             Id = _addOrganizerId,
-            Name = AddedPlacementMode == OrganizerPlacementMode.Station
-                ? AppStrings.Get("StationDefaultName")
-                : string.IsNullOrWhiteSpace(AddNameBox.Text) ? AppStrings.DefaultOrganizerName : AddNameBox.Text.Trim(),
-            PlacementMode = AddedPlacementMode,
+            Name = station
+                ? defaultName
+                : string.IsNullOrWhiteSpace(AddNameBox.Text) ? defaultName : AddNameBox.Text.Trim(),
+            PlacementMode = mode,
             DockOrientation = (DockOrientation)Math.Clamp(AddDockOrientationCombo.SelectedIndex, 0, 1),
             DockIconSizeDip = DockLayoutMath.NormalizeIconSize(AddDockIconSizeSlider.Value),
             DockSpacingFactor = DockLayoutMath.NormalizeSpacing(AddDockSpacingSlider.Value),
             ExpansionMode = station ? OrganizerExpansionMode.Collapsible :
                 (OrganizerExpansionMode)Math.Clamp(AddExpansionModeCombo.SelectedIndex, 0, 1),
-            DockEdge = (OrganizerDockEdge)Math.Clamp(AddDockEdgeCombo.SelectedIndex, 0, 3),
-            Position = new WidgetPosition { MonitorDevice = SelectedDisplayDevice(AddDisplayCombo) ?? string.Empty },
+            DockEdge = edge,
+            Position = new WidgetPosition
+            {
+                MonitorDevice = selectedDevice,
+                MonitorId = string.IsNullOrWhiteSpace(selectedDisplay.MonitorId) ? null : selectedDisplay.MonitorId
+            },
             Layout = new OrganizerLayout { Mode = OrganizerLayoutMode.Grid, Rows = rows, Columns = columns },
             CompactScale = AddCompactScaleSlider.Value,
             CanvasScale = AddCanvasScaleSlider.Value,
@@ -1801,7 +2079,9 @@ public sealed partial class ConsoleWindow : Window
         SelectManagePlacementMode(source.PlacementMode);
         ManageExpansionModeCombo.SelectedIndex = (int)_host.GetRequestedExpansionMode(id);
         ManageExpandedContentModeCombo.SelectedIndex = (int)source.ExpandedContentMode;
-        SelectDisplay(ManageDisplayCombo, source.Position?.MonitorDevice);
+        SelectDisplay(ManageDisplayCombo, source.Position is { } pos
+            ? DisplayPlacementService.ResolveDisplay(pos, out _).Device
+            : null);
         ManageDockEdgeCombo.SelectedIndex = (int)source.DockEdge;
         ManageDockOrientationCombo.SelectedIndex = (int)source.DockOrientation;
         ManageDockIconSizeSlider.SetModelValue(source.DockIconSizeDip);
@@ -1946,7 +2226,10 @@ public sealed partial class ConsoleWindow : Window
         if (_editing.PlacementMode == OrganizerPlacementMode.Station)
         {
             _editing.Position ??= new WidgetPosition();
-            _editing.Position.MonitorDevice = SelectedDisplayDevice(ManageDisplayCombo) ?? string.Empty;
+            string selectedDevice = SelectedDisplayDevice(ManageDisplayCombo) ?? string.Empty;
+            DisplayInfo selectedDisplay = DisplayPlacementService.GetDisplay(selectedDevice);
+            _editing.Position.MonitorDevice = selectedDevice;
+            _editing.Position.MonitorId = string.IsNullOrWhiteSpace(selectedDisplay.MonitorId) ? null : selectedDisplay.MonitorId;
         }
         bool station = _editing.PlacementMode == OrganizerPlacementMode.Station;
         (int rows, int columns) = ReadGridDimensions(ManageRowsSlider, ManageColumnsSlider, station);
@@ -2101,7 +2384,15 @@ public sealed partial class ConsoleWindow : Window
             ShowError(AppStrings.Get("OpenFolderErrorTitle"), AppStrings.Get("MissingStorageMessage"));
             return;
         }
-        Process.Start(new ProcessStartInfo(ManagePathBox.Text) { UseShellExecute = true });
+        try
+        {
+            using Process? _ = Process.Start(new ProcessStartInfo(ManagePathBox.Text) { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error($"无法打开收纳目录：{ManagePathBox.Text}", ex);
+            ShowError(AppStrings.Get("OpenFolderErrorTitle"), ex.Message);
+        }
     }
 
     private void ShowError(string title, string message)
@@ -2205,8 +2496,12 @@ public sealed partial class ConsoleWindow : Window
         DockSpacingFactor = source.DockSpacingFactor,
         DockCenter = source.DockCenter is null ? null : new WidgetPosition
         {
-            MonitorDevice = source.DockCenter.MonitorDevice, XDip = source.DockCenter.XDip, YDip = source.DockCenter.YDip,
-            SavedWorkAreaWidthDip = source.DockCenter.SavedWorkAreaWidthDip, SavedWorkAreaHeightDip = source.DockCenter.SavedWorkAreaHeightDip
+            MonitorDevice = source.DockCenter.MonitorDevice,
+            MonitorId = source.DockCenter.MonitorId,
+            XDip = source.DockCenter.XDip,
+            YDip = source.DockCenter.YDip,
+            SavedWorkAreaWidthDip = source.DockCenter.SavedWorkAreaWidthDip,
+            SavedWorkAreaHeightDip = source.DockCenter.SavedWorkAreaHeightDip
         },
         Layout = new OrganizerLayout { Mode = source.Layout.Mode, Rows = source.Layout.Rows, Columns = source.Layout.Columns },
         CompactScale = source.CompactScale,
@@ -2224,10 +2519,20 @@ public sealed partial class ConsoleWindow : Window
         Position = source.Position is null ? null : new WidgetPosition
         {
             MonitorDevice = source.Position.MonitorDevice,
+            MonitorId = source.Position.MonitorId,
             XDip = source.Position.XDip,
             YDip = source.Position.YDip,
             SavedWorkAreaWidthDip = source.Position.SavedWorkAreaWidthDip,
             SavedWorkAreaHeightDip = source.Position.SavedWorkAreaHeightDip
+        },
+        ExpandedPosition = source.ExpandedPosition is null ? null : new WidgetPosition
+        {
+            MonitorDevice = source.ExpandedPosition.MonitorDevice,
+            MonitorId = source.ExpandedPosition.MonitorId,
+            XDip = source.ExpandedPosition.XDip,
+            YDip = source.ExpandedPosition.YDip,
+            SavedWorkAreaWidthDip = source.ExpandedPosition.SavedWorkAreaWidthDip,
+            SavedWorkAreaHeightDip = source.ExpandedPosition.SavedWorkAreaHeightDip
         },
         StorageRelativePath = source.StorageRelativePath,
         StorageAbsolutePath = source.StorageAbsolutePath,

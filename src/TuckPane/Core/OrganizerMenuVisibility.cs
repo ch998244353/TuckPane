@@ -9,7 +9,7 @@ internal static class OrganizerMenuVisibility
     [
         "ContextAddItem", "ContextNewFolder", "ContextNewNote", "ContextNewTodo",
         "ContextPaste", "ContextDeleteWindow", "ContextOpenStorage", "ContextRename",
-        "ContextManage", "ContextDuplicate", "ContextSwitchPlacement", "ContextSwitchContent",
+        "ContextKeyboardNavigation", "ContextManage", "ContextDuplicate", "ContextSwitchPlacement", "ContextSwitchContent",
         "ContextSwitchExpansion", "ContextHideName"
     ];
 

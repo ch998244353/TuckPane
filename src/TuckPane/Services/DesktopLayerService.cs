@@ -47,7 +47,8 @@ public sealed class DesktopLayerService : IDisposable
 
         if (_desktopIconView == IntPtr.Zero || !NativeMethods.IsWindow(_desktopIconView))
         {
-            _desktopIconView = FindDesktopIconView();
+            _desktopIconView = GetCachedDesktopIconView();
+            if (_desktopIconView == IntPtr.Zero) _desktopIconView = FindDesktopIconView();
         }
 
         bool ownerChanged = _desktopIconView != IntPtr.Zero &&
@@ -59,7 +60,11 @@ public sealed class DesktopLayerService : IDisposable
 
         uint flags = NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE |
             NativeMethods.SWP_NOOWNERZORDER;
-        if (!ownerChanged) flags |= NativeMethods.SWP_NOZORDER;
+        if (!ownerChanged)
+        {
+            if (!showWindow) return;
+            flags |= NativeMethods.SWP_NOZORDER;
+        }
         if (showWindow) flags |= NativeMethods.SWP_SHOWWINDOW;
         _ = NativeMethods.SetWindowPos(
             _window,
@@ -234,17 +239,21 @@ public sealed class DesktopLayerService : IDisposable
             sizeof(int));
     }
 
+    private static readonly int MinTrackSizeXOffset =
+        System.Runtime.InteropServices.Marshal.OffsetOf<NativeMethods.MINMAXINFO>(nameof(NativeMethods.MINMAXINFO.MinTrackSize)).ToInt32();
+    private static readonly int MinTrackSizeYOffset =
+        MinTrackSizeXOffset + System.Runtime.InteropServices.Marshal.OffsetOf<NativeMethods.POINT>(nameof(NativeMethods.POINT.Y)).ToInt32();
+
     private IntPtr ActivationGuard(IntPtr hWnd, uint message, UIntPtr wParam, IntPtr lParam, UIntPtr subclassId, IntPtr referenceData)
     {
         if (message == NativeMethods.WM_MOUSEACTIVATE && !_allowActivation)
         {
             return new IntPtr(NativeMethods.MA_NOACTIVATE);
         }
-        if (message == NativeMethods.WM_GETMINMAXINFO)
+        if (message == NativeMethods.WM_GETMINMAXINFO && lParam != IntPtr.Zero)
         {
-            NativeMethods.MINMAXINFO info = System.Runtime.InteropServices.Marshal.PtrToStructure<NativeMethods.MINMAXINFO>(lParam);
-            info.MinTrackSize = new NativeMethods.POINT { X = 1, Y = 1 };
-            System.Runtime.InteropServices.Marshal.StructureToPtr(info, lParam, fDeleteOld: false);
+            System.Runtime.InteropServices.Marshal.WriteInt32(lParam, MinTrackSizeXOffset, 1);
+            System.Runtime.InteropServices.Marshal.WriteInt32(lParam, MinTrackSizeYOffset, 1);
             return IntPtr.Zero;
         }
         IntPtr result = NativeMethods.DefSubclassProc(hWnd, message, wParam, lParam);
@@ -300,9 +309,13 @@ public sealed class DesktopLayerService : IDisposable
     internal static bool IsDesktopHostClassName(string? className) =>
         className is "Progman" or "WorkerW";
 
+    [ThreadStatic]
+    private static System.Text.StringBuilder? _classNameBuffer;
+
     private static bool IsDesktopHostWindow(IntPtr window)
     {
-        var className = new System.Text.StringBuilder(32);
+        System.Text.StringBuilder className = _classNameBuffer ??= new System.Text.StringBuilder(32);
+        className.Clear();
         return NativeMethods.GetClassName(window, className, className.Capacity) > 0 &&
             IsDesktopHostClassName(className.ToString());
     }

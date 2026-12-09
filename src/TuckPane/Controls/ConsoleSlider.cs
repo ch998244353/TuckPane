@@ -9,8 +9,8 @@ namespace TuckPane.Controls;
 public sealed class ConsoleSlider : Slider
 {
     private Thumb? _thumb;
-    private SolidColorBrush _normalBrush = new(Windows.UI.Color.FromArgb(255, 250, 249, 246));
-    private SolidColorBrush _borderBrush = new(Windows.UI.Color.FromArgb(255, 184, 183, 179));
+    private readonly SolidColorBrush _normalBrush = new(Windows.UI.Color.FromArgb(255, 250, 249, 246));
+    private readonly SolidColorBrush _borderBrush = new(Windows.UI.Color.FromArgb(255, 184, 183, 179));
 
     private bool _adjusting;
     public event EventHandler? AdjustmentCompleted;
@@ -76,12 +76,8 @@ public sealed class ConsoleSlider : Slider
 
     public void SetThumbPalette(Windows.UI.Color color, Windows.UI.Color borderColor)
     {
-        _normalBrush = new SolidColorBrush(color);
-        _borderBrush = new SolidColorBrush(borderColor);
-        if (_thumb is null) return;
-        _thumb.Background = _normalBrush;
-        _thumb.BorderBrush = _borderBrush;
-        _thumb.BorderThickness = new Thickness(1);
+        if (_normalBrush.Color != color) _normalBrush.Color = color;
+        if (_borderBrush.Color != borderColor) _borderBrush.Color = borderColor;
     }
 
     private void UpdateThumbOpacity()

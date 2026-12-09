@@ -16,6 +16,13 @@
         KeyDown="WindowRoot_KeyDown">
 
         <Grid.Resources>
+            <SolidColorBrush x:Key="OrganizerCaptionBrush" Color="#AA17222A" />
+            <Style x:Key="OrganizerCaption" TargetType="Border">
+                <Setter Property="Background" Value="{StaticResource OrganizerCaptionBrush}" />
+                <Setter Property="CornerRadius" Value="6" />
+                <Setter Property="HorizontalAlignment" Value="Center" />
+                <Setter Property="VerticalAlignment" Value="Center" />
+            </Style>
             <Style x:Key="OrganizerMenuPresenterStyle" TargetType="MenuFlyoutPresenter">
                 <Setter Property="HighContrastAdjustment" Value="Auto" />
                 <Setter Property="RequestedTheme" Value="Light" />
@@ -121,6 +128,7 @@
                     <MenuFlyoutItem x:Name="CompactOpenStorageMenuItem" Click="OpenStorageMenuItem_Click" Tag="ContextOpenStorage" Text="打开收纳目录" />
                     <MenuFlyoutItem x:Name="CompactRenameMenuItem" Click="RenameMenuItem_Click" Tag="ContextRename" Text="重命名" />
                     <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Click="KeyboardNavigationMenuItem_Click" Tag="ContextKeyboardNavigation" Text="键盘操作" />
                     <MenuFlyoutItem x:Name="CompactManageMenuItem" Click="ManageMenuItem_Click" Tag="ContextManage" Text="设置" />
                     <MenuFlyoutItem x:Name="CompactDuplicateMenuItem" Click="DuplicateWindowMenuItem_Click" Tag="ContextDuplicate" Text="窗口复制" />
                     <MenuFlyoutItem x:Name="CompactToggleModeMenuItem" Tag="ContextSwitchPlacement" Click="ToggleModeMenuItem_Click" Text="改为定位" />
@@ -205,20 +213,20 @@
                         Glyph="&#xE814;" />
                 </Border>
             </Grid>
-            <TextBlock
-                x:Name="CompactNameText"
-                Grid.Row="2"
-                MaxWidth="72"
-                HorizontalAlignment="Center"
-                VerticalAlignment="Top"
-                FontFamily="Segoe UI Variable Display"
-                FontSize="13"
-                FontWeight="SemiBold"
-                Foreground="White"
-                IsTextSelectionEnabled="False"
-                Text="文件夹"
-                TextAlignment="Center"
-                TextTrimming="CharacterEllipsis" />
+            <Border x:Name="CompactNamePlate" Grid.Row="2" Padding="6,0" VerticalAlignment="Top"
+                Style="{StaticResource OrganizerCaption}">
+                <TextBlock
+                    x:Name="CompactNameText"
+                    MaxWidth="72"
+                    FontFamily="Segoe UI Variable Display"
+                    FontSize="13"
+                    FontWeight="SemiBold"
+                    Foreground="White"
+                    IsTextSelectionEnabled="False"
+                    Text="文件夹"
+                    TextAlignment="Center"
+                    TextTrimming="CharacterEllipsis" />
+            </Border>
         </Grid>
 
         <Grid
@@ -250,6 +258,7 @@
                     <MenuFlyoutItem x:Name="ExpandedOpenStorageMenuItem" Click="OpenStorageMenuItem_Click" Tag="ContextOpenStorage" Text="打开收纳目录" />
                     <MenuFlyoutItem x:Name="ExpandedRenameMenuItem" Click="RenameMenuItem_Click" Tag="ContextRename" Text="重命名" />
                     <MenuFlyoutSeparator />
+                    <MenuFlyoutItem Click="KeyboardNavigationMenuItem_Click" Tag="ContextKeyboardNavigation" Text="键盘操作" />
                     <MenuFlyoutItem x:Name="ExpandedManageMenuItem" Click="ManageMenuItem_Click" Tag="ContextManage" Text="设置" />
                     <MenuFlyoutItem x:Name="ExpandedDuplicateMenuItem" Click="DuplicateWindowMenuItem_Click" Tag="ContextDuplicate" Text="窗口复制" />
                     <MenuFlyoutItem x:Name="ExpandedToggleModeMenuItem" Tag="ContextSwitchPlacement" Click="ToggleModeMenuItem_Click" Text="改为定位" />
@@ -262,21 +271,20 @@
                 <RowDefinition x:Name="ExpandedTitleRow" Height="56" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
-            <TextBlock
-                x:Name="ExpandedNameText"
-                Grid.Row="0"
-                Margin="16,0"
-                HorizontalAlignment="Stretch"
-                VerticalAlignment="Center"
-                AutomationProperties.AutomationId="ExpandedOrganizerName"
-                FontFamily="Segoe UI Variable Display"
-                FontSize="42"
-                FontWeight="SemiBold"
-                Foreground="White"
-                IsHitTestVisible="True"
-                TextAlignment="Center"
-                TextTrimming="CharacterEllipsis"
-                TextWrapping="NoWrap" />
+            <Border x:Name="ExpandedNamePlate" Grid.Row="0" Margin="16,0" Padding="12,0" CornerRadius="10"
+                Style="{StaticResource OrganizerCaption}">
+                <TextBlock
+                    x:Name="ExpandedNameText"
+                    AutomationProperties.AutomationId="ExpandedOrganizerName"
+                    FontFamily="Segoe UI Variable Display"
+                    FontSize="42"
+                    FontWeight="SemiBold"
+                    Foreground="White"
+                    IsHitTestVisible="True"
+                    TextAlignment="Center"
+                    TextTrimming="CharacterEllipsis"
+                    TextWrapping="NoWrap" />
+            </Border>
             <TextBox x:Name="ExpandedNameEditor" Grid.Row="0" Margin="16,0"
                 HorizontalAlignment="Stretch" VerticalAlignment="Center"
                 HorizontalContentAlignment="Stretch" VerticalContentAlignment="Center"
@@ -360,6 +368,7 @@
                 VerticalScrollMode="Enabled">
                 <ItemsRepeater
                     x:Name="ItemsRepeater"
+                    TabFocusNavigation="Local"
                     AllowDrop="True"
                     Background="Transparent"
                     Margin="28,40.5,28,28"
@@ -373,6 +382,7 @@
                         <DataTemplate>
                             <Border
                                 x:Name="ItemHost"
+                                IsTabStop="True" KeyDown="ItemHost_KeyDown" UseSystemFocusVisuals="True"
                                 Background="Transparent"
                                 ContextRequested="Item_ContextRequested"
                                 CornerRadius="16"
@@ -422,6 +432,7 @@
                                         MaxWidth="132"
                                         FontFamily="Segoe UI Variable Text"
                                         FontSize="13"
+                                        FontWeight="Medium"
                                         Foreground="White"
                                         IsHitTestVisible="False"
                                         Text="{Binding Name}"
@@ -437,6 +448,14 @@
                     </ItemsRepeater.ItemTemplate>
                 </ItemsRepeater>
                 </ScrollView>
+                <Border x:Name="ExpandedStorageWarning" Canvas.ZIndex="3"
+                    Width="22" Height="22" Margin="14,10,0,0" CornerRadius="11"
+                    Background="#B81D232B" HorizontalAlignment="Left" VerticalAlignment="Top"
+                    Visibility="Collapsed">
+                    <TextBlock x:Name="ExpandedStorageWarningIcon" FontFamily="Segoe Fluent Icons" FontSize="14"
+                        Foreground="#FFFFC857" Text="&#xE814;" HorizontalAlignment="Center" VerticalAlignment="Center"
+                        AutomationProperties.AutomationId="ExpandedStorageWarning" />
+                </Border>
                 <Border x:Name="RowInsertionLine" Height="2" CornerRadius="1"
                     Background="{ThemeResource SystemControlHighlightAccentBrush}" Visibility="Collapsed"
                     HorizontalAlignment="Left" VerticalAlignment="Top" IsHitTestVisible="False" />

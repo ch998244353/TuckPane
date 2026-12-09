@@ -158,13 +158,14 @@ internal sealed class ItemReorderSession
 
     internal bool TryBeginPreviewTransition(int itemCount, out int[] fromVisualIndices, out int[] toVisualIndices)
     {
-        if (_rowEdit.HasValue) { fromVisualIndices = toVisualIndices = []; return false; }
-        fromVisualIndices = GetVisualIndices(itemCount);
-        toVisualIndices = fromVisualIndices;
-        if (_sealedVisualIndices is not null || _pendingTarget is not int target || _gapPath is null) return false;
-
+        fromVisualIndices = toVisualIndices = [];
+        if (_rowEdit.HasValue || _sealedVisualIndices is not null ||
+            _pendingTarget is not int target || _gapPath is null) return false;
         _pendingTarget = null;
-        if (!_gapPath.MoveGapTo(target, _pendingPrimaryAxis)) return false;
+        if (target == _gapPath.GapIndex) return false;
+
+        fromVisualIndices = GetVisualIndices(itemCount);
+        _gapPath.MoveGapTo(target, _pendingPrimaryAxis);
         toVisualIndices = _gapPath.CreateVisualIndices();
         return true;
     }
@@ -228,11 +229,57 @@ internal sealed class ItemReorderSession
         double width,
         double height)
     {
-        int nearest = TargetIndex;
-        double nearestDistance = Distance(draggedCenter, SlotCenter(nearest, columns, stepX, stepY, width, height));
+        int current = TargetIndex;
+        double currentDistance = Distance(draggedCenter, SlotCenter(current, columns, stepX, stepY, width, height));
+        double columnPosition = (draggedCenter.X - width / 2) / stepX;
+        double rowPosition = (draggedCenter.Y - height / 2) / stepY;
+        if (!double.IsFinite(columnPosition) || !double.IsFinite(rowPosition)) return current;
+
+        // The occupied grid is a rectangle plus its possibly short last row.
+        // In each part, the nearest cell and its axial neighbors cover the two closest slots.
+        int lastRow = (itemCount - 1) / columns;
+        int lastColumn = (itemCount - 1) % columns;
+        int nearest = current;
+        double nearestDistance = double.PositiveInfinity;
+        double runnerUpDistance = double.PositiveInfinity;
+        void Consider(int row, int column, int maxRow, int maxColumn)
+        {
+            if (row < 0 || row > maxRow || column < 0 || column > maxColumn) return;
+            int index = row * columns + column;
+            double distance = Distance(draggedCenter, SlotCenter(index, columns, stepX, stepY, width, height));
+            if (distance < nearestDistance)
+            {
+                runnerUpDistance = nearestDistance;
+                nearestDistance = distance;
+                nearest = index;
+            }
+            else if (distance < runnerUpDistance) runnerUpDistance = distance;
+        }
+
+        if (lastRow > 0)
+        {
+            int row = (int)Math.Round(Math.Clamp(rowPosition, 0, lastRow - 1));
+            int column = (int)Math.Round(Math.Clamp(columnPosition, 0, columns - 1));
+            Consider(row, column, lastRow - 1, columns - 1);
+            Consider(row, column - 1, lastRow - 1, columns - 1);
+            Consider(row, column + 1, lastRow - 1, columns - 1);
+            Consider(row - 1, column, lastRow - 1, columns - 1);
+            Consider(row + 1, column, lastRow - 1, columns - 1);
+        }
+        int finalColumn = (int)Math.Round(Math.Clamp(columnPosition, 0, lastColumn));
+        Consider(lastRow, finalColumn, lastRow, lastColumn);
+        Consider(lastRow, finalColumn - 1, lastRow, lastColumn);
+        Consider(lastRow, finalColumn + 1, lastRow, lastColumn);
+
+        if (nearestDistance + .001 >= currentDistance) return current;
+        if (nearestDistance + .001 < runnerUpDistance) return nearest;
+
+        // Keep the original ordering when competing distances are within its tolerance.
+        nearest = current;
+        nearestDistance = currentDistance;
         for (int index = 0; index < itemCount; index++)
         {
-            if (index == TargetIndex) continue;
+            if (index == current) continue;
             double distance = Distance(draggedCenter, SlotCenter(index, columns, stepX, stepY, width, height));
             if (distance + .001 < nearestDistance)
             {

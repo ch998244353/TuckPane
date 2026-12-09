@@ -6,6 +6,9 @@ namespace TuckPane.Services;
 internal sealed class NativeWindowChromeController : IDisposable
 {
     private static readonly UIntPtr SubclassId = new(0x47464348);
+    private static readonly int ProposedClientTopOffset =
+        Marshal.OffsetOf<NativeMethods.NCCALCSIZE_PARAMS>(nameof(NativeMethods.NCCALCSIZE_PARAMS.ProposedClient)).ToInt32() +
+        Marshal.OffsetOf<NativeMethods.RECT>(nameof(NativeMethods.RECT.Top)).ToInt32();
     private readonly IntPtr _window;
     private readonly DispatcherQueue _dispatcher;
     private readonly NativeMethods.SubclassProc _subclass;
@@ -121,10 +124,11 @@ internal sealed class NativeWindowChromeController : IDisposable
         IntPtr result = NativeMethods.DefSubclassProc(window, message, wParam, lParam);
         if (message == NativeMethods.WM_NCCALCSIZE && wParam != UIntPtr.Zero && lParam != IntPtr.Zero)
         {
-            var parameters = Marshal.PtrToStructure<NativeMethods.NCCALCSIZE_PARAMS>(lParam);
             if (_visibleFrameThickness > 0)
-                parameters.ProposedClient.Top -= _visibleFrameThickness;
-            Marshal.StructureToPtr(parameters, lParam, fDeleteOld: false);
+            {
+                int top = Marshal.ReadInt32(lParam, ProposedClientTopOffset);
+                Marshal.WriteInt32(lParam, ProposedClientTopOffset, top - _visibleFrameThickness);
+            }
             return result;
         }
         if (SystemAppearanceWatcher.IsAppearanceMessage(message)) _appearanceWatcher?.QueueCheck();
@@ -162,7 +166,8 @@ internal sealed class NativeWindowChromeController : IDisposable
     {
         if (hresult >= 0)
         {
-            AppLogger.Performance($"{operation} 完成，HRESULT=0x{hresult:X8}。");
+            if (AppLogger.PerformanceTraceEnabled)
+                AppLogger.Performance($"{operation} 完成，HRESULT=0x{hresult:X8}。");
         }
         else
         {

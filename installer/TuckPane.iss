@@ -1,6 +1,6 @@
 #define MyAppName "TuckPane"
 #ifndef MyAppVersion
-  #define MyAppVersion "4.2.16"
+  #define MyAppVersion "4.3.7"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\artifacts\publish\win-x64"

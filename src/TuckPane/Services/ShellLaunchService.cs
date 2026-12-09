@@ -66,21 +66,30 @@ internal sealed class ShellLaunchService : IDisposable
 
     private void Work(BlockingCollection<(string Path, string Key, TaskCompletionSource Completion)> requests, Action<string> invoke)
     {
-        foreach (var request in requests.GetConsumingEnumerable())
+        try
         {
-            lock (_sync) { if (_disposed) { request.Completion.TrySetCanceled(); continue; } }
-            Exception? error = null;
-            using var operation = AppLogger.Begin(DiagnosticArea.Shell);
-            try { invoke(request.Path); operation.Complete(); }
-            catch (Exception ex) { error = ex; operation.Fail(ex); }
-            lock (_sync) _pending.Remove(request.Key);
-            if (error is null) request.Completion.TrySetResult();
-            else request.Completion.TrySetException(error);
+            foreach (var request in requests.GetConsumingEnumerable())
+            {
+                lock (_sync) { if (_disposed) { request.Completion.TrySetCanceled(); continue; } }
+                Exception? error = null;
+                using var operation = AppLogger.Begin(DiagnosticArea.Shell);
+                try { invoke(request.Path); operation.Complete(); }
+                catch (Exception ex) { error = ex; operation.Fail(ex); }
+                lock (_sync) _pending.Remove(request.Key);
+                if (error is null) request.Completion.TrySetResult();
+                else request.Completion.TrySetException(error);
+            }
+        }
+        finally
+        {
+            lock (_sync) requests.Dispose();
         }
     }
 
     public void Dispose()
     {
+        bool disposeRequests;
+        bool disposePropertyRequests;
         lock (_sync)
         {
             if (_disposed) return;
@@ -90,7 +99,11 @@ internal sealed class ShellLaunchService : IDisposable
             while (_requests.TryTake(out var request)) request.Completion.TrySetCanceled();
             while (_propertyRequests.TryTake(out var request)) request.Completion.TrySetCanceled();
             _pending.Clear();
+            disposeRequests = _worker is null;
+            disposePropertyRequests = _propertyWorker is null;
         }
+        if (disposeRequests) _requests.Dispose();
+        if (disposePropertyRequests) _propertyRequests.Dispose();
         // A native Shell call cannot safely be aborted. Never join a stuck STA from the UI.
     }
 

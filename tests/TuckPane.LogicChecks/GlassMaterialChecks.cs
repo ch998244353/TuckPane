@@ -96,6 +96,24 @@ internal static class GlassMaterialChecks
                 (finish with { ColorOpacity = 0 }), "An optical control also changed another layer.");
         Require(Enum.GetValues<GlassLightDirection>().Select(GlassMaterialOptics.LightOrigin).Distinct().Count() == 4,
             "Light directions must select distinct corners.");
+
+        foreach (GlassMaterialKind kind in Enum.GetValues<GlassMaterialKind>())
+        {
+            var selected = theme with { Material = GlassMaterialSettings.ForPreset(kind) };
+            var rim = GlassMaterialOptics.ResolveRim(selected, true);
+            var reversed = selected with { Material = selected.Material with { LightDirection = GlassLightDirection.BottomRight } };
+            Require(rim.HasDepth && rim.Opacity > 0 &&
+                GlassMaterialOptics.ResolveRim(reversed, true) == (rim with { LightOrigin = System.Numerics.Vector2.One }),
+                "Moving the light must keep the same rim and move its reflection to the opposite corner.");
+            Require(GlassMaterialOptics.ResolveRim(selected with { Material = selected.Material with { Reflection = 0 } }, true) ==
+                (rim with { Opacity = 0 }), "Removing reflection must remove the enhanced rim.");
+            Require(GlassMaterialOptics.ResolveRim(selected with { Material = selected.Material with { Grain = .41 } }, true) ==
+                rim, "Changing grain must leave the rim untouched.");
+            Require(!GlassMaterialOptics.ResolveRim(selected, false).HasDepth &&
+                !GlassMaterialOptics.ResolveRim(selected with { SolidColorMode = true }, true).HasDepth &&
+                GlassMaterialOptics.ResolveRim(selected with { FullyTransparent = true }, true).Opacity == 0,
+                "A non-glass mode retained a glass rim.");
+        }
     }
 
     private static void Require(bool condition, string message)

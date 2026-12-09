@@ -95,9 +95,9 @@ internal static partial class WindowAlignmentMath
         int snapDistance = Math.Max(0, snapDistancePx);
         int releaseDistance = Math.Max(snapDistance, releaseDistancePx);
 
-        Candidate? x = Select(BuildCandidates(moving, work, targets, vertical: true), previous.X, snapDistance, releaseDistance);
+        Candidate? x = Select(EnumerateCandidates(moving, work, targets, vertical: true), previous.X, snapDistance, releaseDistance);
         NativeMethods.RECT aligned = Offset(moving, x?.Delta ?? 0, 0);
-        Candidate? y = Select(BuildCandidates(aligned, work, targets, vertical: false), previous.Y, snapDistance, releaseDistance);
+        Candidate? y = Select(EnumerateCandidates(aligned, work, targets, vertical: false), previous.Y, snapDistance, releaseDistance);
         aligned = Offset(aligned, 0, y?.Delta ?? 0);
 
         return new(
@@ -107,72 +107,65 @@ internal static partial class WindowAlignmentMath
             y is Candidate yCandidate ? CreateGuide(yCandidate, aligned, vertical: false) : null);
     }
 
-    private static List<Candidate> BuildCandidates(
+    private static IEnumerable<Candidate> EnumerateCandidates(
         NativeMethods.RECT moving,
         NativeMethods.RECT work,
         IReadOnlyList<WindowAlignmentTarget> targets,
         bool vertical)
     {
-        var candidates = new List<Candidate>(2 + targets.Count * 4);
-        Add(candidates, moving, work, vertical, WindowAlignmentTargetKind.Screen, Guid.Empty,
+        yield return Create(work, WindowAlignmentTargetKind.Screen, Guid.Empty,
             WindowAlignmentAnchor.Start, WindowAlignmentAnchor.Start);
-        Add(candidates, moving, work, vertical, WindowAlignmentTargetKind.Screen, Guid.Empty,
+        yield return Create(work, WindowAlignmentTargetKind.Screen, Guid.Empty,
             WindowAlignmentAnchor.End, WindowAlignmentAnchor.End);
 
-        foreach (WindowAlignmentTarget target in targets)
+        for (int i = 0; i < targets.Count; i++)
         {
-            Add(candidates, moving, target.Bounds, vertical, WindowAlignmentTargetKind.Organizer, target.Id,
+            WindowAlignmentTarget target = targets[i];
+            yield return Create(target.Bounds, WindowAlignmentTargetKind.Organizer, target.Id,
                 WindowAlignmentAnchor.Start, WindowAlignmentAnchor.Start);
-            Add(candidates, moving, target.Bounds, vertical, WindowAlignmentTargetKind.Organizer, target.Id,
+            yield return Create(target.Bounds, WindowAlignmentTargetKind.Organizer, target.Id,
                 WindowAlignmentAnchor.End, WindowAlignmentAnchor.End);
-            Add(candidates, moving, target.Bounds, vertical, WindowAlignmentTargetKind.Organizer, target.Id,
+            yield return Create(target.Bounds, WindowAlignmentTargetKind.Organizer, target.Id,
                 WindowAlignmentAnchor.Start, WindowAlignmentAnchor.End);
-            Add(candidates, moving, target.Bounds, vertical, WindowAlignmentTargetKind.Organizer, target.Id,
+            yield return Create(target.Bounds, WindowAlignmentTargetKind.Organizer, target.Id,
                 WindowAlignmentAnchor.End, WindowAlignmentAnchor.Start);
         }
-        return candidates;
-    }
 
-    private static void Add(
-        List<Candidate> candidates,
-        NativeMethods.RECT moving,
-        NativeMethods.RECT target,
-        bool vertical,
-        WindowAlignmentTargetKind targetKind,
-        Guid targetId,
-        WindowAlignmentAnchor movingAnchor,
-        WindowAlignmentAnchor targetAnchor)
-    {
-        var key = new WindowAlignmentKey(targetKind, targetId, movingAnchor, targetAnchor);
-        candidates.Add(new(
-            key,
+        Candidate Create(
+            NativeMethods.RECT target, WindowAlignmentTargetKind kind, Guid id,
+            WindowAlignmentAnchor movingAnchor, WindowAlignmentAnchor targetAnchor) => new(
+            new WindowAlignmentKey(kind, id, movingAnchor, targetAnchor),
             Coordinate(target, vertical, targetAnchor) - Coordinate(moving, vertical, movingAnchor),
-            target));
+            target);
     }
 
     private static Candidate? Select(
-        IReadOnlyList<Candidate> candidates,
+        IEnumerable<Candidate> candidates,
         WindowAlignmentKey? previous,
         int snapDistance,
         int releaseDistance)
     {
-        if (previous is WindowAlignmentKey locked)
+        Candidate? nearest = null;
+        long nearestDistance = snapDistance;
+        foreach (Candidate candidate in candidates)
         {
-            foreach (Candidate candidate in candidates)
-            {
-                if (candidate.Key == locked && Math.Abs(candidate.Delta) <= releaseDistance) return candidate;
-            }
+            long distance = Math.Abs((long)candidate.Delta);
+            if (candidate.Key == previous && distance <= releaseDistance) return candidate;
+            if (distance > nearestDistance) continue;
+            if (distance == nearestDistance && nearest is Candidate current && !ComesBefore(candidate.Key, current.Key)) continue;
+            nearest = candidate;
+            nearestDistance = distance;
         }
+        return nearest;
+    }
 
-        return candidates
-            .Where(candidate => Math.Abs(candidate.Delta) <= snapDistance)
-            .OrderBy(candidate => Math.Abs(candidate.Delta))
-            .ThenBy(candidate => candidate.Key.TargetKind)
-            .ThenBy(candidate => candidate.Key.TargetId)
-            .ThenBy(candidate => candidate.Key.MovingAnchor)
-            .ThenBy(candidate => candidate.Key.TargetAnchor)
-            .Cast<Candidate?>()
-            .FirstOrDefault();
+    private static bool ComesBefore(WindowAlignmentKey candidate, WindowAlignmentKey current)
+    {
+        if (candidate.TargetKind != current.TargetKind) return candidate.TargetKind < current.TargetKind;
+        int target = candidate.TargetId.CompareTo(current.TargetId);
+        if (target != 0) return target < 0;
+        if (candidate.MovingAnchor != current.MovingAnchor) return candidate.MovingAnchor < current.MovingAnchor;
+        return candidate.TargetAnchor < current.TargetAnchor;
     }
 
     private static WindowAlignmentGuide CreateGuide(Candidate candidate, NativeMethods.RECT moving, bool vertical)

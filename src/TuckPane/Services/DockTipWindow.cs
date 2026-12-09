@@ -166,9 +166,10 @@ internal sealed class DockTipWindow : Window, IDisposable
             // Placement describes the client body's origin. SetWindowPos describes the outer HWND.
             var origin = new NativeMethods.POINT();
             if (!NativeMethods.GetWindowRect(Hwnd, out var window) || !NativeMethods.ClientToScreen(Hwnd, ref origin)) return;
-            NativeMethods.SetWindowPos(Hwnd, NativeMethods.HWND_TOP,
-                (int)Math.Round(placement.Bounds.X * scale) - (origin.X - window.Left),
-                (int)Math.Round(placement.Bounds.Y * scale) - (origin.Y - window.Top), 0, 0,
+            int left = (int)Math.Round(placement.Bounds.X * scale) - (origin.X - window.Left);
+            int top = (int)Math.Round(placement.Bounds.Y * scale) - (origin.Y - window.Top);
+            if (IsOpen && window.Left == left && window.Top == top && NativeMethods.IsWindowVisible(Hwnd)) return;
+            NativeMethods.SetWindowPos(Hwnd, NativeMethods.HWND_TOP, left, top, 0, 0,
                 NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE |
                 NativeMethods.SWP_NOOWNERZORDER | NativeMethods.SWP_SHOWWINDOW);
             IsOpen = true;

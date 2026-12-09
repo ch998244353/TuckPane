@@ -25,7 +25,7 @@ public sealed partial class MainWindow
     internal DisplayInfo UnifiedExpandedDisplay => _expanded && TryGetLogicalWindowRect(out var bounds)
         ? DisplayPlacementService.ForBounds(bounds)
         : ShouldRememberExpandedPosition() && _definition.ExpandedPosition is { } saved
-            ? DisplayPlacementService.GetDisplay(saved.MonitorDevice)
+            ? DisplayPlacementService.ResolveDisplay(saved, out _)
             : DisplayPlacementService.ForBounds(_compactBounds);
 
     internal void RefreshUnifiedExpandedSize()

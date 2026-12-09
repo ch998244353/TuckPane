@@ -6,7 +6,7 @@ namespace TuckPane;
 
 public sealed partial class MainWindow
 {
-    private void StopCanvasResizeForHide()
+    private void StopCanvasResizeForHide(bool saveAsync = true)
     {
         ClearWindowAlignment();
         if (_canvasResize is null) return;
@@ -20,14 +20,14 @@ public sealed partial class MainWindow
             UpdateCompactPreviewItemScale();
             UpdateSurfaceClips();
             _interactionSaveTimer.Stop();
-            CaptureExpandedPosition();
+            CaptureExpandedPosition(userInitiated: true);
         }
         finally
         {
             _canvasResize = null;
             CompleteUnifiedResize();
         }
-        _ = SaveStateAsync();
+        if (saveAsync) _ = SaveStateAsync();
     }
 
     private bool ApplyCanvasResizeBounds(NativeMethods.RECT bounds, WindowAlignmentResult? alignment)

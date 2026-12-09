@@ -397,6 +397,7 @@ public sealed class ConsolePlacement
     public double WidthDip { get; set; } = 960;
     public double HeightDip { get; set; } = 680;
     public string MonitorDevice { get; set; } = string.Empty;
+    public string? MonitorId { get; set; }
 }
 
 public sealed class OrganizerDefinition
@@ -451,6 +452,7 @@ public sealed class NoteDefinition
 public sealed class NoteWindowPlacement
 {
     public string MonitorDevice { get; set; } = string.Empty;
+    public string? MonitorId { get; set; }
     public double XDip { get; set; }
     public double YDip { get; set; }
     public double WidthDip { get; set; } = 360;
@@ -460,6 +462,7 @@ public sealed class NoteWindowPlacement
 public sealed class NoteDocument
 {
     public int Version { get; set; } = 1;
+    [JsonRequired]
     public string Html { get; set; } = string.Empty;
 }
 
@@ -486,6 +489,7 @@ public sealed class AppStateV1
 public sealed class WidgetPosition
 {
     public string MonitorDevice { get; set; } = string.Empty;
+    public string? MonitorId { get; set; }
     public double XDip { get; set; }
     public double YDip { get; set; }
     public double SavedWorkAreaWidthDip { get; set; }

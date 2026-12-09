@@ -115,16 +115,108 @@ public static class AppPaths
         return NormalizeDirectory(path);
     }
 
-    public static string CreateDefaultOrganizerStoragePath(string defaultDirectory, Guid id)
+    private static readonly HashSet<char> InvalidFolderNameChars = new(
+        Path.GetInvalidFileNameChars().Concat(['/', '\\', ':', '*', '?', '"', '<', '>', '|']));
+    private const int MaximumDefaultFolderNameLength = 80;
+
+    internal static string ResolveDefaultOrganizerName(OrganizerPlacementMode placementMode, OrganizerDockEdge dockEdge) =>
+        placementMode switch
+        {
+            OrganizerPlacementMode.Station => AppStrings.Format("StationListNameFormat", AppStrings.Get(dockEdge switch
+            {
+                OrganizerDockEdge.Left => "DockLeft",
+                OrganizerDockEdge.Top => "DockTop",
+                OrganizerDockEdge.Bottom => "DockBottom",
+                _ => "DockRight"
+            })),
+            OrganizerPlacementMode.Dock => AppStrings.Get("NavDocks"),
+            _ => AppStrings.DefaultOrganizerName
+        };
+
+    internal static string SanitizeOrganizerFolderName(string? windowName, string? fallbackName = null)
     {
-        if (id == Guid.Empty) throw new ArgumentException("Organizer ID cannot be empty.", nameof(id));
-        return Path.Combine(NormalizeDirectory(defaultDirectory), $"收纳窗-{id.ToString("N")[..8]}");
+        string sanitized = SanitizeFolderNameSegment(windowName);
+        if (sanitized.Length > 0) return sanitized;
+
+        sanitized = SanitizeFolderNameSegment(fallbackName);
+        if (sanitized.Length > 0) return sanitized;
+
+        sanitized = SanitizeFolderNameSegment(AppStrings.DefaultOrganizerName);
+        return sanitized.Length > 0 ? sanitized : "Organizer";
+    }
+
+    private static string SanitizeFolderNameSegment(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        string trimmed = raw.Trim();
+        char[] buffer = new char[trimmed.Length];
+        for (int i = 0; i < trimmed.Length; i++)
+        {
+            char c = trimmed[i];
+            buffer[i] = InvalidFolderNameChars.Contains(c) || char.IsControl(c) ? '_' : c;
+        }
+        string safe = new string(buffer).Trim().TrimEnd(' ', '.');
+        if (safe.Length > MaximumDefaultFolderNameLength)
+        {
+            int limit = MaximumDefaultFolderNameLength;
+            if (char.IsHighSurrogate(safe[limit - 1])) limit--;
+            safe = safe[..limit].Trim().TrimEnd(' ', '.');
+        }
+        if (safe.Length == 0 || safe.All(static c => c == '.')) return string.Empty;
+        if (IsReservedWindowsDeviceName(safe)) safe = "_" + safe;
+        return safe;
+    }
+
+    private static bool IsReservedWindowsDeviceName(string name)
+    {
+        int dot = name.IndexOf('.');
+        string stem = (dot >= 0 ? name[..dot] : name).TrimEnd(' ');
+        if (stem.Equals("CON", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("PRN", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("AUX", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("NUL", StringComparison.OrdinalIgnoreCase) ||
+            stem.Equals("CLOCK$", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (stem.Length == 4 &&
+            (stem.StartsWith("COM", StringComparison.OrdinalIgnoreCase) ||
+             stem.StartsWith("LPT", StringComparison.OrdinalIgnoreCase)))
+        {
+            char suffix = stem[3];
+            return suffix is (>= '1' and <= '9') or '\u00B9' or '\u00B2' or '\u00B3';
+        }
+        return false;
+    }
+
+    private const int MaximumDefaultFolderCollisionAttempts = 10_000;
+
+    public static string CreateDefaultOrganizerStoragePath(
+        string defaultDirectory,
+        string? windowName,
+        IEnumerable<string>? occupiedPaths = null,
+        string? fallbackName = null)
+    {
+        string root = NormalizeDirectory(defaultDirectory);
+        string baseName = SanitizeOrganizerFolderName(windowName, fallbackName);
+        string[] occupied = occupiedPaths is null ? [] : occupiedPaths as string[] ?? occupiedPaths.ToArray();
+        EnsureDefaultRootNotOccupied(root, occupied);
+        for (int attempt = 1; attempt <= MaximumDefaultFolderCollisionAttempts; attempt++)
+        {
+            string candidate = FormatDefaultCandidate(root, baseName, attempt);
+            if (!IsStorageCandidateOccupied(candidate, occupied))
+            {
+                return candidate;
+            }
+        }
+        throw new InvalidOperationException(AppStrings.Get("DefaultStoragePathOccupied"));
     }
 
     internal static string CreateDefaultOrganizerStorageDirectory(
         string defaultDirectory,
-        Guid id,
-        IEnumerable<string> occupiedPaths)
+        string? windowName,
+        IEnumerable<string> occupiedPaths,
+        string? fallbackName = null)
     {
         if (string.IsNullOrWhiteSpace(defaultDirectory) || !Path.IsPathFullyQualified(defaultDirectory) ||
             defaultDirectory.StartsWith(@"\\", StringComparison.Ordinal))
@@ -133,11 +225,48 @@ public static class AppPaths
         if (!Directory.Exists(root))
             throw new DirectoryNotFoundException(AppStrings.Get("DefaultStorageDirectoryMissing"));
         root = ValidateCustomStoragePath(root);
-        string candidate = CreateDefaultOrganizerStoragePath(root, id);
-        if (File.Exists(candidate) || Directory.Exists(candidate) || occupiedPaths.Any(path => PathsOverlap(candidate, path)))
-            throw new InvalidOperationException(AppStrings.Get("DefaultStoragePathOccupied"));
-        Directory.CreateDirectory(candidate);
-        return candidate;
+        string baseName = SanitizeOrganizerFolderName(windowName, fallbackName);
+        string[] occupied = occupiedPaths as string[] ?? occupiedPaths.ToArray();
+        EnsureDefaultRootNotOccupied(root, occupied);
+        for (int attempt = 1; attempt <= MaximumDefaultFolderCollisionAttempts; attempt++)
+        {
+            string candidate = FormatDefaultCandidate(root, baseName, attempt);
+            if (IsStorageCandidateOccupied(candidate, occupied)) continue;
+            if (NativeMethods.CreateDirectory(candidate, IntPtr.Zero))
+            {
+                return candidate;
+            }
+            int error = System.Runtime.InteropServices.Marshal.GetLastWin32Error();
+            if (error == NativeMethods.ERROR_ALREADY_EXISTS) continue;
+            System.Runtime.InteropServices.Marshal.ThrowExceptionForHR(
+                System.Runtime.InteropServices.Marshal.GetHRForLastWin32Error());
+        }
+        throw new InvalidOperationException(AppStrings.Get("DefaultStoragePathOccupied"));
+    }
+
+    private static string FormatDefaultCandidate(string root, string baseName, int attempt) =>
+        attempt == 1 ? Path.Combine(root, baseName) : Path.Combine(root, $"{baseName} {attempt}");
+
+    private static void EnsureDefaultRootNotOccupied(string root, IReadOnlyList<string> occupied)
+    {
+        for (int i = 0; i < occupied.Count; i++)
+        {
+            string existing = NormalizeDirectory(occupied[i]);
+            if (SamePath(root, existing) || IsAncestor(existing, root))
+            {
+                throw new InvalidOperationException(AppStrings.Get("DefaultStoragePathOccupied"));
+            }
+        }
+    }
+
+    private static bool IsStorageCandidateOccupied(string candidate, IReadOnlyList<string> occupied)
+    {
+        if (File.Exists(candidate) || Directory.Exists(candidate)) return true;
+        for (int i = 0; i < occupied.Count; i++)
+        {
+            if (PathsOverlap(candidate, occupied[i])) return true;
+        }
+        return false;
     }
 
     public static string ValidateCustomStoragePath(string path)

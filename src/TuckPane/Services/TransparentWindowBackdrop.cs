@@ -57,9 +57,8 @@ internal sealed class TransparentWindowBackdrop : CompositionBrushBackdrop
         if (e.Message.MessageId == WM_ERASEBKGND)
         {
             // Clearing to GDI black initializes the client pixels for DWM's
-            // alpha-aware composition. The acquired HDC and brush are scoped
-            // to this operation so reconnects cannot leak native resources.
-            if (ClearBackground(e.Message.Hwnd))
+            // alpha-aware composition. Reuse the WM_ERASEBKGND HDC and stock brush to avoid per-erase GDI churn.
+            if (ClearBackground(e.Message.Hwnd, (IntPtr)e.Message.WParam))
             {
                 e.Result = 1;
                 e.Handled = true;
@@ -112,15 +111,22 @@ internal sealed class TransparentWindowBackdrop : CompositionBrushBackdrop
         }
     }
 
-    private static bool ClearBackground(IntPtr hwnd)
+    private static bool ClearBackground(IntPtr hwnd, IntPtr providedHdc = default)
     {
         if (hwnd == IntPtr.Zero) return false;
 
-        IntPtr hdc = GetDC(hwnd);
+        bool acquiredDc = providedHdc == IntPtr.Zero;
+        IntPtr hdc = acquiredDc ? GetDC(hwnd) : providedHdc;
         if (hdc == IntPtr.Zero) return false;
         try
         {
             if (!GetClientRect(hwnd, out Rect rect)) return false;
+
+            IntPtr stockBlack = NativeMethods.GetStockObject(NativeMethods.BLACK_BRUSH);
+            if (stockBlack != IntPtr.Zero)
+            {
+                return FillRect(hdc, ref rect, stockBlack) != 0;
+            }
 
             IntPtr brush = CreateSolidBrush(0);
             if (brush == IntPtr.Zero) return false;
@@ -135,7 +141,7 @@ internal sealed class TransparentWindowBackdrop : CompositionBrushBackdrop
         }
         finally
         {
-            _ = ReleaseDC(hwnd, hdc);
+            if (acquiredDc) _ = ReleaseDC(hwnd, hdc);
         }
     }
 

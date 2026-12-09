@@ -1,3 +1,4 @@
+using TuckPane;
 using TuckPane.Core;
 using TuckPane.Models;
 using TuckPane.Services;
@@ -18,6 +19,7 @@ internal static class NoteSavePlacementChecks
             Console.WriteLine("PASS note-save-placement: missing/invalid initial placement recovers defaults; strict file validation remains intact.");
             await CheckWriteRecoveryAsync(root);
             Console.WriteLine("PASS note-save-placement: valid placement changes persist; locked-file failure preserves original and later saves recover. No GUI.");
+            CheckPortableSnapshotChanges();
         }
         finally
         {
@@ -27,6 +29,37 @@ internal static class NoteSavePlacementChecks
                 Path.GetFileName(fullRoot).StartsWith("TuckPane-note-placement-", StringComparison.Ordinal), "Unsafe test cleanup path.");
             Directory.Delete(fullRoot, recursive: true);
         }
+    }
+
+    private static void CheckPortableSnapshotChanges()
+    {
+        var written = new PortableNoteDocument
+        {
+            Html = "<p>legacy note</p>", Theme = NoteTheme.Graphite,
+            Placement = new() { MonitorDevice = "test-display", XDip = 28, YDip = 94 }
+        };
+        var state = new PortableNoteDocument
+        {
+            Html = written.Html, Theme = NoteTheme.RainBlue,
+            Placement = new() { MonitorDevice = "TEST-DISPLAY", XDip = 28, YDip = 94 }
+        };
+        Require(NoteWindow.PortableSnapshotsMatch(written, state, ignoreTheme: true),
+            "Displaying the current global palette alone must not force the entire document to be rewritten.");
+        Require(!NoteWindow.PortableSnapshotsMatch(written, state, ignoreTheme: false),
+            "An explicit theme sync must compare the real persisted theme.");
+        state.Html += " edit";
+        Require(!NoteWindow.PortableSnapshotsMatch(written, state, ignoreTheme: true),
+            "An active body edit must never be skipped, even on first open with a different palette.");
+        state.Html = written.Html;
+        state.FontSize += 1;
+        Require(!NoteWindow.PortableSnapshotsMatch(written, state, ignoreTheme: true), "Font changes must persist.");
+        state.FontSize = written.FontSize;
+        state.ShowRuledLines = !written.ShowRuledLines;
+        Require(!NoteWindow.PortableSnapshotsMatch(written, state, ignoreTheme: true), "Line setting changes must persist.");
+        state.ShowRuledLines = written.ShowRuledLines;
+        state.Placement.XDip += 20;
+        Require(!NoteWindow.PortableSnapshotsMatch(written, state, ignoreTheme: true), "Window placement changes must persist.");
+        Console.WriteLine("PASS portable Note snapshot: passive palette, explicit theme synchronization, body/font/rule/placement changes.");
     }
 
     private static async Task CheckEditingAsync(string root)

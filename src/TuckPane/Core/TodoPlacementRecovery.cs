@@ -26,6 +26,7 @@ internal sealed class TodoPlacementRecovery(PortableNotePlacement? initial)
     private static PortableNotePlacement Copy(PortableNotePlacement value) => new()
     {
         MonitorDevice = value.MonitorDevice,
+        MonitorId = string.IsNullOrWhiteSpace(value.MonitorId) ? null : value.MonitorId,
         XDip = value.XDip,
         YDip = value.YDip,
         WidthDip = value.WidthDip,

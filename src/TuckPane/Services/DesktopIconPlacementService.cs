@@ -28,24 +28,66 @@ internal sealed class DesktopIconPlacementService
     private static readonly Guid ShellBrowserInterface = new("000214E2-0000-0000-C000-000000000046");
     private static readonly Guid ShellFolderInterface = new("000214E6-0000-0000-C000-000000000046");
 
-    internal async Task<DesktopIconPlacementResult> PositionAsync(
+    internal Task<DesktopIconPlacementResult> PositionAsync(
         string finalDesktopPath,
         NativeMethods.POINT dropScreenPoint,
         CancellationToken cancellationToken = default)
     {
         string finalPath = Path.GetFullPath(finalDesktopPath);
-        TimeSpan timeout = TimeSpan.FromSeconds(1);
-        long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
-        DesktopIconPlacementResult last = new(DesktopIconPlacementStatus.Failed, null, "桌面图标视图尚未载入新项目。");
-        while (System.Diagnostics.Stopwatch.GetElapsedTime(startedAt) < timeout)
+        var completion = new TaskCompletionSource<DesktopIconPlacementResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            last = TryPosition(finalPath, dropScreenPoint);
-            if (last.Status != DesktopIconPlacementStatus.Failed) return last;
-            await Task.Delay(50, cancellationToken);
-        }
-        return last with { Warning = $"桌面图标定位在 1 秒内未完成：{last.Warning}" };
+            int hr = CoInitializeEx(IntPtr.Zero, 0x2 | 0x4);
+            bool comInitialized = hr is 0 or 1;
+            try
+            {
+                TimeSpan timeout = TimeSpan.FromSeconds(1);
+                long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                DesktopIconPlacementResult last = new(DesktopIconPlacementStatus.Failed, null, "桌面图标视图尚未载入新项目。");
+                while (System.Diagnostics.Stopwatch.GetElapsedTime(startedAt) < timeout)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        completion.TrySetCanceled(cancellationToken);
+                        return;
+                    }
+                    last = TryPosition(finalPath, dropScreenPoint);
+                    if (last.Status != DesktopIconPlacementStatus.Failed)
+                    {
+                        completion.TrySetResult(last);
+                        return;
+                    }
+                    if (cancellationToken.WaitHandle.WaitOne(50))
+                    {
+                        completion.TrySetCanceled(cancellationToken);
+                        return;
+                    }
+                }
+                completion.TrySetResult(last with { Warning = $"桌面图标定位在 1 秒内未完成：{last.Warning}" });
+            }
+            catch (Exception ex)
+            {
+                completion.TrySetException(ex);
+            }
+            finally
+            {
+                if (comInitialized) CoUninitialize();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "TuckPane.DesktopIconPlacement"
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return completion.Task;
     }
+
+    [DllImport("ole32.dll")]
+    private static extern int CoInitializeEx(IntPtr reserved, uint concurrencyModel);
+
+    [DllImport("ole32.dll")]
+    private static extern void CoUninitialize();
 
     private static DesktopIconPlacementResult TryPosition(string finalPath, NativeMethods.POINT dropScreenPoint)
     {

@@ -52,16 +52,21 @@ internal sealed class WindowAlignmentGuideOverlay : IDisposable
             if (_registered) return;
             Windows.UI.Color accent = new UISettings().GetColorValue(UIColorType.Accent);
             uint color = accent.R | ((uint)accent.G << 8) | ((uint)accent.B << 16);
+            IntPtr brush = NativeMethods.CreateSolidBrush(color);
             var windowClass = new NativeMethods.WNDCLASSEX
             {
                 Size = (uint)Marshal.SizeOf<NativeMethods.WNDCLASSEX>(),
                 WindowProc = Marshal.GetFunctionPointerForDelegate(WindowProc),
                 Instance = NativeMethods.GetModuleHandle(null),
-                Background = NativeMethods.CreateSolidBrush(color),
+                Background = brush,
                 ClassName = ClassName
             };
             _registered = NativeMethods.RegisterClassEx(ref windowClass) != 0;
-            if (!_registered) AppLogger.Error($"无法注册窗口对齐指示线，Win32={Marshal.GetLastWin32Error()}。");
+            if (!_registered)
+            {
+                if (brush != IntPtr.Zero) _ = NativeMethods.DeleteObject(brush);
+                AppLogger.Error($"无法注册窗口对齐指示线，Win32={Marshal.GetLastWin32Error()}。");
+            }
         }
     }
 

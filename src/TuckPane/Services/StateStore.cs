@@ -8,8 +8,20 @@ public sealed class StateStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
     private readonly SemaphoreSlim _saveGate = new(1, 1);
+    private readonly SemaphoreSlim _diskIoGate = new(1, 1);
+    private readonly object _saveRequestsGate = new();
+    private TaskCompletionSource? _saveRequestsIdle;
+    private CoalescedSaveBatch? _coalescedBatch;
+    private int _saveRequests;
     private readonly string _statePath;
     private readonly string _backupPath;
+    private bool _preserveRecoveredBackup;
+
+    private sealed class CoalescedSaveBatch(AppStateV2 state)
+    {
+        public AppStateV2 State = state;
+        public TaskCompletionSource Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
     public StateStore(string? statePath = null)
     {
@@ -19,68 +31,200 @@ public sealed class StateStore
 
     public async Task<AppStateV2> LoadAsync()
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_statePath)!);
-        // A damaged existing state is not a fresh installation. Preserve the
-        // existing recovery/migration defaults unless both files are absent.
-        bool newUser = !File.Exists(_statePath) && !File.Exists(_backupPath);
-        LoadResult? loaded = await TryLoadAsync(_statePath) ?? await TryLoadAsync(_backupPath);
-        AppStateV2 state = Normalize(loaded?.State ?? (newUser ? NewUserDefaults.CreateState() : new AppStateV2()));
-        if (loaded is { RequiresMigration: true }) await PersistMigrationAsync(state, loaded.SourcePath);
-        return state;
+        await _saveGate.WaitAsync();
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_statePath)!);
+            // First-run defaults apply only when both files are absent.
+            bool newUser = !File.Exists(_statePath) && !File.Exists(_backupPath);
+            LoadResult? loaded = await TryLoadAsync(_statePath) ?? await TryLoadAsync(_backupPath);
+            _preserveRecoveredBackup = string.Equals(loaded?.SourcePath, _backupPath, StringComparison.OrdinalIgnoreCase);
+            AppStateV2 state = Normalize(loaded?.State ?? (newUser ? NewUserDefaults.CreateState() : new AppStateV2()));
+            if (loaded is { RequiresMigration: true })
+            {
+                await PersistSnapshotAsync(JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions),
+                    _preserveRecoveredBackup ? null : loaded.SourcePath);
+                _preserveRecoveredBackup = false;
+            }
+            return state;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new StateConfigurationUnavailableException(ex);
+        }
+        finally
+        {
+            _saveGate.Release();
+        }
     }
 
     public Task SaveAsync(AppStateV2 state) => SaveAsync(state, null);
 
-    internal async Task SaveAsync(AppStateV2 state, Action? snapshotCaptured, Func<Task>? beforeSnapshot = null)
+    internal Task SaveAsync(AppStateV2 state, Action? snapshotCaptured, Func<Task>? beforeSnapshot = null)
     {
+        if (snapshotCaptured is null && beforeSnapshot is null)
+            return SaveCoalescedAsync(state);
+        return SaveDirectAsync(state, snapshotCaptured, beforeSnapshot);
+    }
+
+    private Task SaveCoalescedAsync(AppStateV2 state)
+    {
+        CoalescedSaveBatch batch;
+        lock (_saveRequestsGate)
+        {
+            if (_coalescedBatch is not null)
+            {
+                _coalescedBatch.State = state;
+                return _coalescedBatch.Completion.Task;
+            }
+            batch = new CoalescedSaveBatch(state);
+            _coalescedBatch = batch;
+            ++_saveRequests;
+        }
+        _ = RunCoalescedSaveLeaderAsync(batch);
+        return batch.Completion.Task;
+    }
+
+    private async Task RunCoalescedSaveLeaderAsync(CoalescedSaveBatch batch)
+    {
+        bool gateAcquired = false;
+        Exception? failure = null;
+        try
+        {
+            await _saveGate.WaitAsync();
+            gateAcquired = true;
+            AppStateV2 latest;
+            lock (_saveRequestsGate)
+            {
+                if (ReferenceEquals(_coalescedBatch, batch)) _coalescedBatch = null;
+                latest = batch.State;
+            }
+            byte[] snapshot = JsonSerializer.SerializeToUtf8Bytes(Normalize(latest), JsonOptions);
+            await PersistSnapshotAsync(snapshot, _preserveRecoveredBackup ? null : _statePath).ConfigureAwait(false);
+            _preserveRecoveredBackup = false;
+        }
+        catch (Exception ex)
+        {
+            lock (_saveRequestsGate)
+            {
+                if (ReferenceEquals(_coalescedBatch, batch)) _coalescedBatch = null;
+            }
+            failure = ex;
+        }
+        finally
+        {
+            if (gateAcquired) _saveGate.Release();
+            CompleteSaveRequest();
+            if (failure is null) batch.Completion.TrySetResult();
+            else batch.Completion.TrySetException(failure);
+        }
+    }
+
+    private async Task SaveDirectAsync(AppStateV2 state, Action? snapshotCaptured, Func<Task>? beforeSnapshot)
+    {
+        lock (_saveRequestsGate) ++_saveRequests;
         await _saveGate.WaitAsync();
         try
         {
             if (beforeSnapshot is not null) await beforeSnapshot();
             snapshotCaptured?.Invoke();
-            // Normalization reads and mutates the live model. Freeze the JSON on its owner before handing off I/O.
-            string json = JsonSerializer.Serialize(Normalize(state), JsonOptions);
-            await PersistSnapshotAsync(json, _statePath);
+            // Normalization reads and mutates the live model. Freeze its UTF-8 snapshot before handing off I/O.
+            byte[] snapshot = JsonSerializer.SerializeToUtf8Bytes(Normalize(state), JsonOptions);
+            // The backup remains the last good copy until the repair of the main file succeeds.
+            await PersistSnapshotAsync(snapshot, _preserveRecoveredBackup ? null : _statePath).ConfigureAwait(false);
+            _preserveRecoveredBackup = false;
         }
         finally
         {
             _saveGate.Release();
+            CompleteSaveRequest();
         }
     }
 
-    private async Task PersistMigrationAsync(AppStateV2 state, string legacyPath)
+    private void CompleteSaveRequest()
     {
-        await _saveGate.WaitAsync();
-        try
+        lock (_saveRequestsGate)
         {
-            string? backupSource = legacyPath.Equals(_backupPath, StringComparison.OrdinalIgnoreCase) ? null : legacyPath;
-            await PersistSnapshotAsync(JsonSerializer.Serialize(state, JsonOptions), backupSource);
-        }
-        finally
-        {
-            _saveGate.Release();
-        }
-    }
-
-    private Task PersistSnapshotAsync(string json, string? backupSource) => Task.Run(async () =>
-    {
-        Directory.CreateDirectory(Path.GetDirectoryName(_statePath)!);
-        string temporary = _statePath + ".tmp";
-        try
-        {
-            await File.WriteAllTextAsync(temporary, json).ConfigureAwait(false);
-            if (backupSource is not null && File.Exists(backupSource))
-                File.Copy(backupSource, _backupPath, overwrite: true);
-            await MoveIntoPlaceAsync(temporary, _statePath).ConfigureAwait(false);
-        }
-        catch
-        {
-            try { File.Delete(temporary); }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            if (--_saveRequests == 0)
             {
-                AppLogger.Error("Unable to remove temporary state snapshot.", ex);
+                _saveRequestsIdle?.TrySetResult();
+                _saveRequestsIdle = null;
             }
-            throw;
+        }
+    }
+
+    internal void SaveImmediateSync(AppStateV2 state, int lockTimeoutMs = 2000)
+    {
+        byte[] snapshot = JsonSerializer.SerializeToUtf8Bytes(Normalize(state), JsonOptions);
+        // Wait only on the background-only _diskIoGate (never on UI-context-bound _saveGate continuations)
+        // so WM_QUERYENDSESSION on the UI thread can never deadlock against queued async saves.
+        bool acquired = _diskIoGate.Wait(lockTimeoutMs);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_statePath)!);
+            string temporary = $"{_statePath}.{Guid.NewGuid():N}.shutdown.tmp";
+            try
+            {
+                File.WriteAllBytes(temporary, snapshot);
+                if (!_preserveRecoveredBackup && File.Exists(_statePath))
+                    File.Copy(_statePath, _backupPath, overwrite: true);
+                File.Move(temporary, _statePath, overwrite: true);
+                _preserveRecoveredBackup = false;
+            }
+            catch
+            {
+                try { File.Delete(temporary); }
+                catch { /* Best-effort cleanup on shutdown path. */ }
+                throw;
+            }
+        }
+        finally
+        {
+            if (acquired) _diskIoGate.Release();
+        }
+    }
+
+    internal async Task WaitForPendingSavesAsync()
+    {
+        while (true)
+        {
+            Task pending;
+            lock (_saveRequestsGate)
+            {
+                if (_saveRequests == 0) return;
+                pending = (_saveRequestsIdle ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            }
+            await pending;
+        }
+    }
+
+    private Task PersistSnapshotAsync(byte[] snapshot, string? backupSource) => Task.Run(async () =>
+    {
+        await _diskIoGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_statePath)!);
+            string temporary = _statePath + ".tmp";
+            try
+            {
+                await File.WriteAllBytesAsync(temporary, snapshot).ConfigureAwait(false);
+                if (backupSource is not null && File.Exists(backupSource))
+                    File.Copy(backupSource, _backupPath, overwrite: true);
+                await MoveIntoPlaceAsync(temporary, _statePath).ConfigureAwait(false);
+            }
+            catch
+            {
+                try { File.Delete(temporary); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    AppLogger.Error("Unable to remove temporary state snapshot.", ex);
+                }
+                throw;
+            }
+        }
+        finally
+        {
+            _diskIoGate.Release();
         }
     });
 
@@ -102,17 +246,28 @@ public sealed class StateStore
 
     private static async Task<LoadResult?> TryLoadAsync(string path)
     {
-        if (!File.Exists(path)) return null;
+        string json;
+        try { json = await File.ReadAllTextAsync(path); }
+        catch (FileNotFoundException) { return null; }
+
         try
         {
-            string json = await File.ReadAllTextAsync(path);
             using JsonDocument document = JsonDocument.Parse(json);
-            int schemaVersion = document.RootElement.TryGetProperty("SchemaVersion", out JsonElement schema)
-                ? schema.GetInt32()
-                : 1;
+            JsonElement root = document.RootElement;
+            bool hasSchemaVersion = root.TryGetProperty(nameof(AppStateV1.SchemaVersion), out JsonElement schema);
+            if (!hasSchemaVersion &&
+                !root.TryGetProperty(nameof(AppStateV1.WidgetName), out _) &&
+                !root.TryGetProperty(nameof(AppStateV1.StartWithWindows), out _) &&
+                !root.TryGetProperty(nameof(AppStateV1.Position), out _) &&
+                !root.TryGetProperty(nameof(AppStateV1.ItemOrder), out _))
+            {
+                throw new JsonException("The configuration has no recognized state fields.");
+            }
+
+            int schemaVersion = hasSchemaVersion ? schema.GetInt32() : 1;
             if (schemaVersion >= 2)
             {
-                AppStateV2? current = JsonSerializer.Deserialize<AppStateV2>(json, JsonOptions);
+                AppStateV2? current = root.Deserialize<AppStateV2>(JsonOptions);
                 if (current is null) return null;
                 current.GlobalSettings ??= new GlobalSettings();
                 if (schemaVersion < 3) current.GlobalSettings.Language = AppLanguage.ChineseSimplified;
@@ -173,7 +328,7 @@ public sealed class StateStore
                 return new(current, schemaVersion < 16, path);
             }
 
-            AppStateV1 legacy = JsonSerializer.Deserialize<AppStateV1>(json, JsonOptions) ?? new AppStateV1();
+            AppStateV1 legacy = root.Deserialize<AppStateV1>(JsonOptions) ?? new AppStateV1();
             return new(Migrate(legacy, File.GetCreationTimeUtc(path)), true, path);
         }
         catch (Exception ex)
@@ -228,10 +383,19 @@ public sealed class StateStore
             try
             {
                 string path = state.GlobalSettings.DefaultStorageDirectory.Trim();
-                state.GlobalSettings.DefaultStorageDirectory = Path.IsPathFullyQualified(path) &&
-                    !path.StartsWith(@"\\", StringComparison.Ordinal)
-                    ? Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-                    : null;
+                if (Path.IsPathFullyQualified(path) && !path.StartsWith(@"\\", StringComparison.Ordinal))
+                {
+                    string normalized = Path.GetFullPath(path).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    string root = (Path.GetPathRoot(normalized) ?? string.Empty).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    state.GlobalSettings.DefaultStorageDirectory =
+                        Path.IsPathFullyQualified(normalized) && !normalized.Equals(root, StringComparison.OrdinalIgnoreCase)
+                            ? normalized
+                            : null;
+                }
+                else
+                {
+                    state.GlobalSettings.DefaultStorageDirectory = null;
+                }
             }
             catch
             {
@@ -396,7 +560,7 @@ public sealed class StateStore
                 }
             }
             organizer.Notes ??= [];
-            var noteNames = new List<string>();
+            var noteNames = new HashSet<string>(StringComparer.CurrentCultureIgnoreCase);
             foreach (NoteDefinition note in organizer.Notes)
             {
                 if (note.Id == Guid.Empty || !noteIds.Add(note.Id))
@@ -405,8 +569,7 @@ public sealed class StateStore
                     noteIds.Add(note.Id);
                 }
                 string name = note.Name?.Trim() ?? string.Empty;
-                note.Name = string.IsNullOrWhiteSpace(name) ||
-                    noteNames.Contains(name, StringComparer.CurrentCultureIgnoreCase)
+                note.Name = string.IsNullOrWhiteSpace(name) || noteNames.Contains(name)
                     ? OrganizerNoteRules.CreateDefaultName(noteNames)
                     : name;
                 noteNames.Add(note.Name);
@@ -450,16 +613,17 @@ public sealed class StateStore
         }
 
         var acceptedParents = new Dictionary<Guid, Guid>();
+        var visited = new HashSet<Guid>();
         foreach (OrganizerDefinition organizer in state.Organizers)
         {
             if (requestedContainers[organizer.Id] is not Guid containerId) continue;
             if (organizer.PlacementMode is OrganizerPlacementMode.Station or OrganizerPlacementMode.Dock ||
-                !state.Organizers.Any(candidate => candidate.Id == containerId) ||
+                !ids.Contains(containerId) ||
                 organizer.Id == containerId)
                 continue;
 
             bool cycle = false;
-            var visited = new HashSet<Guid>();
+            visited.Clear();
             Guid current = containerId;
             while (visited.Add(current))
             {
@@ -476,20 +640,43 @@ public sealed class StateStore
             organizer.ContainerOrganizerId = containerId;
         }
 
+        var childrenByContainer = new Dictionary<Guid, List<OrganizerDefinition>>();
+        foreach (OrganizerDefinition candidate in state.Organizers)
+        {
+            if (candidate.ContainerOrganizerId is not Guid parentId) continue;
+            if (!childrenByContainer.TryGetValue(parentId, out List<OrganizerDefinition>? children))
+            {
+                children = [];
+                childrenByContainer[parentId] = children;
+            }
+            children.Add(candidate);
+        }
+
         foreach (OrganizerDefinition organizer in state.Organizers)
         {
-            HashSet<string> containedKeys = state.Organizers
-                .Where(candidate => candidate.ContainerOrganizerId == organizer.Id)
-                .Select(candidate => OrganizerContainment.ItemKey(candidate.Id))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var nextOrder = originalOrders[organizer.Id]
-                .Where(key => !OrganizerContainment.TryParseItemKey(key, out _) || containedKeys.Contains(key))
-                .ToList();
-            foreach (OrganizerDefinition child in state.Organizers.Where(candidate =>
-                candidate.ContainerOrganizerId == organizer.Id))
+            List<OrganizerDefinition>? children = childrenByContainer.GetValueOrDefault(organizer.Id);
+            HashSet<string>? containedKeys = null;
+            if (children is { Count: > 0 })
             {
-                string key = OrganizerContainment.ItemKey(child.Id);
-                if (!nextOrder.Contains(key, StringComparer.OrdinalIgnoreCase)) nextOrder.Add(key);
+                containedKeys = new HashSet<string>(children.Count, StringComparer.OrdinalIgnoreCase);
+                foreach (OrganizerDefinition child in children)
+                    containedKeys.Add(OrganizerContainment.ItemKey(child.Id));
+            }
+            var nextOrder = new List<string>(originalOrders[organizer.Id].Count + (children?.Count ?? 0));
+            var seenOrder = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in originalOrders[organizer.Id])
+            {
+                if (OrganizerContainment.TryParseItemKey(key, out _) && (containedKeys is null || !containedKeys.Contains(key)))
+                    continue;
+                if (seenOrder.Add(key)) nextOrder.Add(key);
+            }
+            if (children is { Count: > 0 })
+            {
+                foreach (OrganizerDefinition child in children)
+                {
+                    string key = OrganizerContainment.ItemKey(child.Id);
+                    if (seenOrder.Add(key)) nextOrder.Add(key);
+                }
             }
             organizer.IconRowCounts = OrganizerIconRows.Reconcile(organizer, nextOrder);
             organizer.ItemOrder = nextOrder;
@@ -498,9 +685,30 @@ public sealed class StateStore
 
         if (state.ConsolePlacement is not null)
         {
-            state.ConsolePlacement.WidthDip = Math.Max(860, state.ConsolePlacement.WidthDip);
-            state.ConsolePlacement.HeightDip = Math.Max(600, state.ConsolePlacement.HeightDip);
+            if (!IsValidConsolePlacement(state.ConsolePlacement))
+            {
+                state.ConsolePlacement = null;
+            }
+            else
+            {
+                state.ConsolePlacement.WidthDip = Math.Max(860, state.ConsolePlacement.WidthDip);
+                state.ConsolePlacement.HeightDip = Math.Max(600, state.ConsolePlacement.HeightDip);
+            }
         }
         return state;
     }
+
+    internal static bool IsValidConsolePlacement(ConsolePlacement placement) =>
+        double.IsFinite(placement.XDip) && double.IsFinite(placement.YDip) &&
+        double.IsFinite(placement.WidthDip) && double.IsFinite(placement.HeightDip) &&
+        placement.XDip is > -10000 and < 30000 &&
+        placement.YDip is > -10000 and < 30000 &&
+        placement.WidthDip is > 0 and <= 10000 &&
+        placement.HeightDip is > 0 and <= 10000;
+}
+
+internal sealed class StateConfigurationUnavailableException : IOException
+{
+    internal StateConfigurationUnavailableException(Exception cause)
+        : base("The saved configuration is temporarily unavailable.", cause) => HResult = cause.HResult;
 }

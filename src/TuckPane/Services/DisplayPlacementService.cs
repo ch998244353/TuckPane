@@ -3,10 +3,20 @@ using TuckPane.Core;
 
 namespace TuckPane.Services;
 
-internal sealed record DisplayInfo(string Device, NativeMethods.RECT Monitor, NativeMethods.RECT Work, double Scale);
+internal sealed record DisplayInfo(
+    string Device,
+    NativeMethods.RECT Monitor,
+    NativeMethods.RECT Work,
+    double Scale,
+    string MonitorId = "",
+    bool IsPrimary = false);
 
 internal static class DisplayPlacementService
 {
+    private static readonly object _displayCacheGate = new();
+    private static IReadOnlyList<DisplayInfo>? _cachedDisplays;
+    private static long _displayCacheTickMs;
+    private const long DisplayCacheLifetimeMs = 1000;
     internal const double ExpandedSideInsetDip = 28;
     internal const double StationSideInsetDip = 12;
     internal const double StationTopInsetDip = 12;
@@ -29,8 +39,31 @@ internal static class DisplayPlacementService
             ? StationSideInsetDip
             : ExpandedSideInsetDip;
 
-    public static IReadOnlyList<DisplayInfo> GetDisplays()
+    internal static void InvalidateDisplayCache()
     {
+        lock (_displayCacheGate)
+        {
+            _cachedDisplays = null;
+            _displayCacheTickMs = 0;
+        }
+    }
+
+    public static IReadOnlyList<DisplayInfo> GetDisplays() => GetDisplays(forceRefresh: false);
+
+    internal static IReadOnlyList<DisplayInfo> GetDisplays(bool forceRefresh)
+    {
+        long now = Environment.TickCount64;
+        if (!forceRefresh)
+        {
+            lock (_displayCacheGate)
+            {
+                if (_cachedDisplays is { Count: > 0 } cached && now - _displayCacheTickMs < DisplayCacheLifetimeMs)
+                {
+                    return cached;
+                }
+            }
+        }
+
         var displays = new List<DisplayInfo>();
         NativeMethods.EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr monitor, IntPtr hdc, ref NativeMethods.RECT monitorRect, IntPtr data) =>
         {
@@ -42,20 +75,142 @@ internal static class DisplayPlacementService
                 {
                     scale = dpiX / 96d;
                 }
-                displays.Add(new(info.szDevice, info.rcMonitor, info.rcWork, scale));
+                string monitorId = GetMonitorHardwareId(info.szDevice);
+                bool isPrimary = (info.dwFlags & NativeMethods.MONITORINFOF_PRIMARY) != 0;
+                displays.Add(new(info.szDevice, info.rcMonitor, info.rcWork, scale, monitorId, isPrimary));
             }
             return true;
         }, IntPtr.Zero);
+
+        if (displays.Count > 0)
+        {
+            lock (_displayCacheGate)
+            {
+                _cachedDisplays = displays;
+                _displayCacheTickMs = now;
+            }
+        }
+
         return displays;
     }
 
-    internal static DisplayInfo GetDisplay(string? device = null)
+    internal static DisplayInfo SelectPrimary(IReadOnlyList<DisplayInfo> displays) =>
+        displays.FirstOrDefault(display => display.IsPrimary)
+        ?? displays.FirstOrDefault(display => display.Monitor.Left == 0 && display.Monitor.Top == 0)
+        ?? displays[0];
+
+    internal static DisplayInfo ResolveDisplay(
+        IReadOnlyList<DisplayInfo> displays,
+        string? monitorId,
+        string? monitorDevice,
+        out bool isFallback)
     {
-        IReadOnlyList<DisplayInfo> displays = GetDisplays();
-        return displays.FirstOrDefault(display => string.Equals(display.Device, device, StringComparison.OrdinalIgnoreCase))
-            ?? displays.FirstOrDefault(display => display.Monitor.Left == 0 && display.Monitor.Top == 0)
-            ?? displays.First();
+        if (displays.Count == 0)
+        {
+            throw new InvalidOperationException("No displays available.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(monitorId))
+        {
+            DisplayInfo? byId = displays.FirstOrDefault(display =>
+                !string.IsNullOrWhiteSpace(display.MonitorId) &&
+                string.Equals(display.MonitorId, monitorId, StringComparison.OrdinalIgnoreCase));
+            if (byId is not null)
+            {
+                isFallback = false;
+                return byId;
+            }
+
+            // A known physical monitor is offline; never match a different monitor by volatile \\.\DISPLAYn.
+            isFallback = true;
+            return SelectPrimary(displays);
+        }
+
+        if (!string.IsNullOrWhiteSpace(monitorDevice))
+        {
+            DisplayInfo? byDevice = displays.FirstOrDefault(display =>
+                string.Equals(display.Device, monitorDevice, StringComparison.OrdinalIgnoreCase));
+            if (byDevice is not null)
+            {
+                isFallback = false;
+                return byDevice;
+            }
+
+            isFallback = true;
+            return SelectPrimary(displays);
+        }
+
+        isFallback = false;
+        return SelectPrimary(displays);
     }
+
+    internal static DisplayInfo ResolveDisplay(string? monitorId, string? monitorDevice, out bool isFallback) =>
+        ResolveDisplay(GetDisplays(), monitorId, monitorDevice, out isFallback);
+
+    internal static DisplayInfo ResolveDisplay(WidgetPosition? saved, out bool isFallback) =>
+        ResolveDisplay(GetDisplays(), saved?.MonitorId, saved?.MonitorDevice, out isFallback);
+
+    internal static bool HasSavedLocation(WidgetPosition? saved) =>
+        saved is not null &&
+        (!string.IsNullOrWhiteSpace(saved.MonitorId) || !string.IsNullOrWhiteSpace(saved.MonitorDevice));
+
+    internal static bool BackfillMonitorIdentity(WidgetPosition? saved, DisplayInfo display, bool isFallback)
+    {
+        if (saved is null || isFallback || string.IsNullOrWhiteSpace(display.MonitorId)) return false;
+        if (string.Equals(saved.MonitorId, display.MonitorId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(saved.MonitorDevice, display.Device, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        saved.MonitorId = display.MonitorId;
+        saved.MonitorDevice = display.Device;
+        return true;
+    }
+
+    internal static bool BackfillMonitorIdentity(ConsolePlacement? saved, DisplayInfo display, bool isFallback)
+    {
+        if (saved is null || isFallback || string.IsNullOrWhiteSpace(display.MonitorId)) return false;
+        if (string.Equals(saved.MonitorId, display.MonitorId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(saved.MonitorDevice, display.Device, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        saved.MonitorId = display.MonitorId;
+        saved.MonitorDevice = display.Device;
+        return true;
+    }
+
+    internal static bool BackfillMonitorIdentity(NoteWindowPlacement? saved, DisplayInfo display, bool isFallback)
+    {
+        if (saved is null || isFallback || string.IsNullOrWhiteSpace(display.MonitorId)) return false;
+        if (string.Equals(saved.MonitorId, display.MonitorId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(saved.MonitorDevice, display.Device, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        saved.MonitorId = display.MonitorId;
+        saved.MonitorDevice = display.Device;
+        return true;
+    }
+
+    internal static bool BackfillMonitorIdentity(PortableNotePlacement? saved, DisplayInfo display, bool isFallback)
+    {
+        if (saved is null || isFallback || string.IsNullOrWhiteSpace(display.MonitorId)) return false;
+        if (string.Equals(saved.MonitorId, display.MonitorId, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(saved.MonitorDevice, display.Device, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        saved.MonitorId = display.MonitorId;
+        saved.MonitorDevice = display.Device;
+        return true;
+    }
+
+    internal static DisplayInfo GetDisplay(string? device = null) =>
+        ResolveDisplay(GetDisplays(), monitorId: null, monitorDevice: device, out _);
+
+    internal static DisplayInfo GetDisplay(string? device, string? monitorId) =>
+        ResolveDisplay(GetDisplays(), monitorId, device, out _);
 
     public static NativeMethods.RECT Restore(
         WidgetPosition? saved,
@@ -63,11 +218,7 @@ internal static class DisplayPlacementService
         int heightPx,
         WindowAlignmentInsets? alignmentInsets = null)
     {
-        IReadOnlyList<DisplayInfo> displays = GetDisplays();
-        DisplayInfo display = displays.FirstOrDefault(d => string.Equals(d.Device, saved?.MonitorDevice, StringComparison.OrdinalIgnoreCase))
-            ?? displays.FirstOrDefault(d => d.Monitor.Left == 0 && d.Monitor.Top == 0)
-            ?? displays.First();
-
+        DisplayInfo display = ResolveDisplay(saved, out _);
         return RestoreToDisplay(saved, display, widthPx, heightPx, alignmentInsets);
     }
 
@@ -78,17 +229,62 @@ internal static class DisplayPlacementService
         int heightPx,
         WindowAlignmentInsets? alignmentInsets = null)
     {
-        int x = saved is null || string.IsNullOrWhiteSpace(saved.MonitorDevice)
+        bool hasLocation = HasSavedLocation(saved);
+        int x = !hasLocation
             ? display.Work.Left + (display.Work.Width - widthPx) / 2
-            : display.Work.Left + (int)Math.Round(saved.XDip * display.Scale);
-        int y = saved is null || string.IsNullOrWhiteSpace(saved.MonitorDevice)
+            : display.Work.Left + (int)Math.Round(saved!.XDip * display.Scale);
+        int y = !hasLocation
             ? display.Work.Top + (int)Math.Round(96 * display.Scale)
-            : display.Work.Top + (int)Math.Round(saved.YDip * display.Scale);
+            : display.Work.Top + (int)Math.Round(saved!.YDip * display.Scale);
         var bounds = new NativeMethods.RECT { Left = x, Top = y, Right = x + widthPx, Bottom = y + heightPx };
         return alignmentInsets is WindowAlignmentInsets insets
             ? WindowAlignmentMath.ClampFrame(bounds, display.Work, insets)
             : Clamp(bounds, display.Work);
     }
+
+    internal static WindowAlignmentInsets TryGetOverlappedFrameInsets(IntPtr hwnd, double scale)
+    {
+        if (hwnd != IntPtr.Zero &&
+            NativeMethods.IsWindowVisible(hwnd) &&
+            Math.Abs(NativeMethods.GetDpiForWindow(hwnd) / 96d - Math.Max(1, scale)) < 0.01 &&
+            NativeMethods.GetWindowRect(hwnd, out NativeMethods.RECT outer) &&
+            NativeMethods.DwmGetWindowAttribute(
+                hwnd,
+                NativeMethods.DWMWA_EXTENDED_FRAME_BOUNDS,
+                out NativeMethods.RECT extended,
+                System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.RECT>()) >= 0)
+        {
+            int left = extended.Left - outer.Left;
+            int top = extended.Top - outer.Top;
+            int right = outer.Right - extended.Right;
+            int bottom = outer.Bottom - extended.Bottom;
+            if (left is >= 0 and <= 24 && top is >= 0 and <= 24 && right is >= 0 and <= 24 && bottom is >= 0 and <= 24 &&
+                (left > 0 || top > 0 || right > 0 || bottom > 0))
+            {
+                return new WindowAlignmentInsets(left, top, right, bottom);
+            }
+        }
+
+        uint dpi = (uint)Math.Max(96, Math.Round(Math.Max(1, scale) * 96d));
+        int visibleBorder = 1;
+        if (hwnd != IntPtr.Zero &&
+            NativeMethods.SupportsWindows11DwmAttributes &&
+            NativeMethods.DwmGetWindowAttribute(hwnd, NativeMethods.DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, out int borderPx, sizeof(int)) >= 0 &&
+            borderPx is >= 0 and <= 8)
+        {
+            visibleBorder = borderPx;
+        }
+        int padded = NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CXPADDEDBORDER, dpi);
+        int side = Math.Max(0, NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CXSIZEFRAME, dpi) + padded - visibleBorder);
+        int bottomInset = Math.Max(0, NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CYSIZEFRAME, dpi) + padded - visibleBorder);
+        return new WindowAlignmentInsets(side, 0, side, bottomInset);
+    }
+
+    internal static NativeMethods.RECT ClampOverlappedWindow(
+        NativeMethods.RECT outerBounds,
+        NativeMethods.RECT work,
+        WindowAlignmentInsets frameInsets) =>
+        WindowAlignmentMath.ClampFrame(outerBounds, work, frameInsets);
 
     public static NativeMethods.RECT Clamp(NativeMethods.RECT bounds, NativeMethods.RECT work)
     {
@@ -530,6 +726,7 @@ internal static class DisplayPlacementService
         return new WidgetPosition
         {
             MonitorDevice = display.Device,
+            MonitorId = string.IsNullOrWhiteSpace(display.MonitorId) ? null : display.MonitorId,
             XDip = (anchor.Left - display.Work.Left) / display.Scale,
             YDip = (anchor.Top - display.Work.Top) / display.Scale,
             SavedWorkAreaWidthDip = display.Work.Width / display.Scale,
@@ -595,23 +792,25 @@ internal static class DisplayPlacementService
 
     public static WidgetPosition Capture(NativeMethods.RECT bounds, IntPtr window = default)
     {
-        var point = new NativeMethods.POINT { X = bounds.Left + bounds.Width / 2, Y = bounds.Top + bounds.Height / 2 };
-        IntPtr monitor = NativeMethods.MonitorFromPoint(point, NativeMethods.MONITOR_DEFAULTTONEAREST);
+        IntPtr monitor = MonitorAtCenter(bounds);
         NativeMethods.MONITORINFOEX info = CreateMonitorInfo();
         NativeMethods.GetMonitorInfo(monitor, ref info);
-        double scale = 1;
+        double scale = 0;
         if (NativeMethods.GetDpiForMonitor(monitor, 0, out uint dpiX, out _) == 0 && dpiX > 0)
         {
             scale = dpiX / 96d;
         }
-        if (window != IntPtr.Zero)
+        else if (window != IntPtr.Zero)
         {
             scale = Math.Max(1, NativeMethods.GetDpiForWindow(window) / 96d);
         }
+        if (scale <= 0) scale = 1;
 
+        string monitorId = ResolveMonitorHardwareId(info.szDevice);
         return new WidgetPosition
         {
             MonitorDevice = info.szDevice,
+            MonitorId = string.IsNullOrWhiteSpace(monitorId) ? null : monitorId,
             XDip = (bounds.Left - info.rcWork.Left) / scale,
             YDip = (bounds.Top - info.rcWork.Top) / scale,
             SavedWorkAreaWidthDip = info.rcWork.Width / scale,
@@ -621,16 +820,84 @@ internal static class DisplayPlacementService
 
     public static DisplayInfo ForBounds(NativeMethods.RECT bounds)
     {
-        var point = new NativeMethods.POINT { X = bounds.Left + bounds.Width / 2, Y = bounds.Top + bounds.Height / 2 };
-        IntPtr monitor = NativeMethods.MonitorFromPoint(point, NativeMethods.MONITOR_DEFAULTTONEAREST);
+        IntPtr monitor = MonitorAtCenter(bounds);
         NativeMethods.MONITORINFOEX info = CreateMonitorInfo();
         NativeMethods.GetMonitorInfo(monitor, ref info);
+        lock (_displayCacheGate)
+        {
+            if (_cachedDisplays is { Count: > 0 } cached &&
+                Environment.TickCount64 - _displayCacheTickMs < DisplayCacheLifetimeMs)
+            {
+                DisplayInfo? hit = cached.FirstOrDefault(d =>
+                    string.Equals(d.Device, info.szDevice, StringComparison.OrdinalIgnoreCase) &&
+                    d.Monitor.Left == info.rcMonitor.Left && d.Monitor.Top == info.rcMonitor.Top &&
+                    d.Monitor.Right == info.rcMonitor.Right && d.Monitor.Bottom == info.rcMonitor.Bottom &&
+                    d.Work.Left == info.rcWork.Left && d.Work.Top == info.rcWork.Top &&
+                    d.Work.Right == info.rcWork.Right && d.Work.Bottom == info.rcWork.Bottom);
+                if (hit is not null) return hit;
+            }
+        }
         double scale = 1;
         if (NativeMethods.GetDpiForMonitor(monitor, 0, out uint dpiX, out _) == 0 && dpiX > 0)
         {
             scale = dpiX / 96d;
         }
-        return new(info.szDevice, info.rcMonitor, info.rcWork, scale);
+        string monitorId = GetMonitorHardwareId(info.szDevice);
+        bool isPrimary = (info.dwFlags & NativeMethods.MONITORINFOF_PRIMARY) != 0;
+        return new(info.szDevice, info.rcMonitor, info.rcWork, scale, monitorId, isPrimary);
+    }
+
+    private static string ResolveMonitorHardwareId(string deviceName)
+    {
+        lock (_displayCacheGate)
+        {
+            if (_cachedDisplays is { Count: > 0 } cached &&
+                Environment.TickCount64 - _displayCacheTickMs < DisplayCacheLifetimeMs)
+            {
+                DisplayInfo? hit = cached.FirstOrDefault(d =>
+                    string.Equals(d.Device, deviceName, StringComparison.OrdinalIgnoreCase));
+                if (hit is not null && !string.IsNullOrWhiteSpace(hit.MonitorId))
+                {
+                    return hit.MonitorId;
+                }
+            }
+        }
+        return GetMonitorHardwareId(deviceName);
+    }
+
+    private static string GetMonitorHardwareId(string? deviceName)
+    {
+        if (string.IsNullOrWhiteSpace(deviceName)) return string.Empty;
+        string? fallbackId = null;
+        int cb = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.DISPLAY_DEVICE>();
+        for (uint index = 0; index < 8; index++)
+        {
+            var device = new NativeMethods.DISPLAY_DEVICE { cb = cb };
+            if (!NativeMethods.EnumDisplayDevices(deviceName, index, ref device, NativeMethods.EDD_GET_DEVICE_INTERFACE_NAME))
+            {
+                break;
+            }
+            if (string.IsNullOrWhiteSpace(device.DeviceID)) continue;
+            if ((device.StateFlags & NativeMethods.DISPLAY_DEVICE_ACTIVE) != 0)
+            {
+                return device.DeviceID;
+            }
+            fallbackId ??= device.DeviceID;
+        }
+        return fallbackId ?? string.Empty;
+    }
+
+    internal static IntPtr MonitorAtCenter(NativeMethods.RECT bounds) =>
+        NativeMethods.MonitorFromPoint(
+            new NativeMethods.POINT { X = bounds.Left + bounds.Width / 2, Y = bounds.Top + bounds.Height / 2 },
+            NativeMethods.MONITOR_DEFAULTTONEAREST);
+
+    internal static IntPtr ResolveMonitorHandle(DisplayInfo display)
+    {
+        IntPtr monitor = MonitorAtCenter(display.Monitor);
+        NativeMethods.MONITORINFOEX info = CreateMonitorInfo();
+        return NativeMethods.GetMonitorInfo(monitor, ref info) &&
+            string.Equals(info.szDevice, display.Device, StringComparison.OrdinalIgnoreCase) ? monitor : IntPtr.Zero;
     }
 
     private static NativeMethods.MONITORINFOEX CreateMonitorInfo() => new()

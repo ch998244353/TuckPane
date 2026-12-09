@@ -20,18 +20,26 @@ public sealed partial class ConsoleWindow
     {
         ThemeTarget.Station => OrganizerPlacementMode.Station,
         ThemeTarget.Dock => OrganizerPlacementMode.Dock,
-        _ => AddPlacementModeCombo.SelectedIndex == 1
+        _ => AddPlacementModeCombo?.SelectedIndex == 1
             ? OrganizerPlacementMode.Positioned : OrganizerPlacementMode.Floating
     };
 
-    private SettingsCreationDraft NewCreationDraft(ThemeTarget category) => new(new OrganizerDefinition
+    private SettingsCreationDraft NewCreationDraft(ThemeTarget category)
     {
-        Name = category == ThemeTarget.Organizer ? AppStrings.DefaultOrganizerName :
-            AppStrings.Get(category == ThemeTarget.Station ? "StationDefaultName" : "NavDocks"),
-        PlacementMode = category == ThemeTarget.Station ? OrganizerPlacementMode.Station :
-            category == ThemeTarget.Dock ? OrganizerPlacementMode.Dock : OrganizerPlacementMode.Floating,
-        Position = new WidgetPosition { MonitorDevice = GetPrimaryDisplay().Device }
-    }, null);
+        OrganizerPlacementMode mode = category == ThemeTarget.Station ? OrganizerPlacementMode.Station :
+            category == ThemeTarget.Dock ? OrganizerPlacementMode.Dock : OrganizerPlacementMode.Floating;
+        DisplayInfo primary = GetPrimaryDisplay();
+        return new(new OrganizerDefinition
+        {
+            Name = AppPaths.ResolveDefaultOrganizerName(mode, OrganizerDockEdge.Right),
+            PlacementMode = mode,
+            Position = new WidgetPosition
+            {
+                MonitorDevice = primary.Device,
+                MonitorId = string.IsNullOrWhiteSpace(primary.MonitorId) ? null : primary.MonitorId
+            }
+        }, null);
+    }
 
     private void CaptureCreationDraft()
     {
@@ -96,7 +104,6 @@ public sealed partial class ConsoleWindow
             AddDockSpacingSlider.SetModelValue(value.DockSpacingFactor);
         }
         finally { _loadingCreation = false; _loadingDefaultName = false; }
-        UpdateAddStoragePath();
         UpdateAddControls();
     }
 

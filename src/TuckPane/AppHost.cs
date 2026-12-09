@@ -3,6 +3,7 @@ using TuckPane.Services;
 using TuckPane.Core;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Media.Imaging;
 
 namespace TuckPane;
 
@@ -29,6 +30,7 @@ public sealed partial class AppHost : IDisposable
     private readonly HashSet<string> _trayHiddenExternalTodos = new(StringComparer.OrdinalIgnoreCase);
     private readonly NoteStore _noteStore = new();
     private readonly DispatcherQueue _dispatcher = DispatcherQueue.GetForCurrentThread();
+    private DispatcherQueueTimer? _displayChangeDebounceTimer;
     private TrayIconService? _tray;
     private MainWindow? _expandedWindow;
     private MainWindow? _organizerDragHoverSource;
@@ -38,16 +40,25 @@ public sealed partial class AppHost : IDisposable
     private NativeMethods.RECT _organizerDragHoverBounds;
     private bool _transparencyNoticeShown;
     private bool _gridFallbackNoticeShown;
+    private bool _disposed;
     private readonly ExitPreparation _exitPreparation = new();
+    private BitmapImage? _noteIcon;
+    private BitmapImage? _todoIcon;
+    private BitmapImage? _organizerIcon;
 
     public AppStateV2 State { get; private set; } = new();
     public TransferQueue TransferQueue { get; } = new();
     internal ShellLaunchService ShellLauncher { get; } = new();
-    public ConsoleWindow Console { get; private set; } = null!;
+    internal IconCacheService IconCache { get; } = new();
+    internal BitmapImage NoteIcon => _noteIcon ??= new(new Uri("ms-appx:///Assets/Note.png")) { DecodePixelWidth = 128 };
+    internal BitmapImage TodoIcon => _todoIcon ??= new(new Uri("ms-appx:///Assets/Todo.png")) { DecodePixelWidth = 128 };
+    internal BitmapImage OrganizerIcon => _organizerIcon ??= new(new Uri("ms-appx:///Assets/TuckPane.png")) { DecodePixelWidth = 128 };
+    public ConsoleWindow? Console { get; private set; }
     internal AppUpdateService Updates { get; private set; } = null!;
     internal bool IsPreparingUpdate { get; private set; }
+    internal bool IsExitInProgress => _exitPreparation.IsActive;
     public IReadOnlyCollection<MainWindow> Windows => _windows.Values;
-    internal event EventHandler? ThemeChanged;
+    internal event Action<ThemeTarget?>? ThemeChanged;
 
     public async Task SetOrganizerTextColorAsync(OrganizerTextColor color)
     {
@@ -64,16 +75,22 @@ public sealed partial class AppHost : IDisposable
             State.GlobalSettings.OrganizerTextColor = previous;
             throw;
         }
-        ThemeChanged?.Invoke(this, EventArgs.Empty);
+        ThemeChanged?.Invoke(null);
     }
 
     internal IReadOnlyList<WindowAlignmentTarget> GetWindowAlignmentTargets(MainWindow source, DisplayInfo display)
     {
+        if (_windows.Count <= 1) return [];
         var targets = new List<WindowAlignmentTarget>(_windows.Count - 1);
+        IntPtr? displayMonitor = null;
         foreach (MainWindow window in _windows.Values.OrderBy(window => window.OrganizerId))
         {
             if (ReferenceEquals(window, source) || !window.TryGetWindowAlignmentFrame(out NativeMethods.RECT bounds)) continue;
-            if (!string.Equals(DisplayPlacementService.ForBounds(bounds).Device, display.Device, StringComparison.OrdinalIgnoreCase)) continue;
+            displayMonitor ??= DisplayPlacementService.ResolveMonitorHandle(display);
+            bool sameDisplay = displayMonitor != IntPtr.Zero
+                ? DisplayPlacementService.MonitorAtCenter(bounds) == displayMonitor
+                : string.Equals(DisplayPlacementService.ForBounds(bounds).Device, display.Device, StringComparison.OrdinalIgnoreCase);
+            if (!sameDisplay) continue;
             targets.Add(new(window.OrganizerId, bounds));
         }
         return targets;
@@ -121,17 +138,23 @@ public sealed partial class AppHost : IDisposable
         StartupService.Apply(State.GlobalSettings.StartWithWindows);
 
         Updates = new AppUpdateService();
-        Console = new ConsoleWindow(this);
-        Console.InitializeHostWindow();
-        _tray = new TrayIconService(Console.Hwnd, () => State.GlobalSettings.StartWithWindows, () => TransferQueue.IsActive,
-            HandleTrayCommand, LifecycleWindowCounts);
-        TransferQueue.StateChanged += (_, _) => _dispatcher.TryEnqueue(() => Console.UpdateTransferState());
+        InitializeResidentOwner();
+        _tray = new TrayIconService(
+            ResidentOwnerHwnd,
+            () => State.GlobalSettings.StartWithWindows,
+            () => TransferQueue.IsActive,
+            HandleTrayCommand,
+            LifecycleWindowCounts,
+            onSessionEnding: FlushStateForSystemShutdown,
+            onDisplayChanged: QueueDisplayTopologyRefresh,
+            onTaskbarRecreated: HandleTaskbarRecreated);
+        TransferQueue.StateChanged += (_, _) => _dispatcher.TryEnqueue(() => Console?.UpdateTransferState());
 
         if (NormalizePositionedPlacementsOnStartup() | NormalizeStationPlacementsOnStartup()) await SaveStateAsync();
         ReconcileUnifiedExpanded();
         if (_unifiedExpandedChanges.Capture(State) is not null) await SaveStateAsync();
         foreach (OrganizerDefinition organizer in State.Organizers) CreateWindow(organizer);
-        Console.RefreshAll();
+        RefreshLoadedSettings();
         _ = Updates.CheckAsync(false);
     }
 
@@ -153,14 +176,21 @@ public sealed partial class AppHost : IDisposable
         Guid id = draft.Id;
         if (id == Guid.Empty || State.Organizers.Any(item => item.Id == id))
             throw new InvalidOperationException(AppStrings.Get("OrganizerIdOccupied"));
-        draft.Name = string.IsNullOrWhiteSpace(draft.Name) ? AppStrings.DefaultOrganizerName : draft.Name.Trim();
+        string defaultName = AppPaths.ResolveDefaultOrganizerName(draft.PlacementMode, draft.DockEdge);
+        draft.Name = draft.PlacementMode == OrganizerPlacementMode.Station
+            ? defaultName
+            : string.IsNullOrWhiteSpace(draft.Name) ? defaultName : draft.Name.Trim();
         draft.CreatedAtUtc = DateTimeOffset.UtcNow;
         string itemsPath;
         string? defaultStorageDirectory = null;
         if (string.IsNullOrWhiteSpace(storagePath))
         {
             defaultStorageDirectory = AppPaths.ResolveDefaultStorageDirectory(State.GlobalSettings);
-            itemsPath = AppPaths.CreateDefaultOrganizerStoragePath(defaultStorageDirectory, id);
+            itemsPath = AppPaths.CreateDefaultOrganizerStoragePath(
+                defaultStorageDirectory,
+                draft.Name,
+                State.Organizers.Select(AppPaths.ResolveStoragePath),
+                defaultName);
             draft.StorageRelativePath = string.Empty;
             draft.StorageAbsolutePath = itemsPath;
             draft.StorageOwnedByApp = true;
@@ -172,7 +202,7 @@ public sealed partial class AppHost : IDisposable
 
         draft.CompactScale = State.GlobalSettings.ResolveCompactScale(draft.PlacementMode, draft.CompactScale);
         DisplayInfo primary = DisplayPlacementService.GetDisplay();
-        DisplayInfo selectedDisplay = DisplayPlacementService.GetDisplay(draft.Position?.MonitorDevice);
+        DisplayInfo selectedDisplay = DisplayPlacementService.ResolveDisplay(draft.Position, out _);
         NativeMethods.RECT bounds;
         if (draft.PlacementMode == OrganizerPlacementMode.Station)
         {
@@ -208,8 +238,10 @@ public sealed partial class AppHost : IDisposable
             {
                 itemsPath = AppPaths.CreateDefaultOrganizerStorageDirectory(
                     defaultStorageDirectory,
-                    id,
-                    State.Organizers.Select(AppPaths.ResolveStoragePath));
+                    draft.Name,
+                    State.Organizers.Select(AppPaths.ResolveStoragePath),
+                    defaultName);
+                draft.StorageAbsolutePath = itemsPath;
                 createdStorage = true;
             }
             State.Organizers.Add(draft);
@@ -217,7 +249,7 @@ public sealed partial class AppHost : IDisposable
             ReconcileUnifiedExpanded();
             await SaveStateAsync();
             CreateWindow(draft);
-            Console.RefreshAll();
+            RefreshLoadedSettings();
             return draft;
         }
         catch
@@ -512,11 +544,6 @@ public sealed partial class AppHost : IDisposable
                 return;
             }
             PortableNoteDocument portable = await _noteStore.LoadPortableAsync(fullPath);
-            if (portable.Theme != State.GlobalSettings.NoteTheme)
-            {
-                portable.Theme = State.GlobalSettings.NoteTheme;
-                await _noteStore.SavePortableAsync(fullPath, portable);
-            }
             if (IsPreparingUpdate) return;
             var definition = new NoteDefinition
             {
@@ -737,49 +764,38 @@ public sealed partial class AppHost : IDisposable
             Path.GetFullPath(AppPaths.ResolveStoragePath(item)).TrimEnd(Path.DirectorySeparatorChar)
                 .Equals(directory.TrimEnd(Path.DirectorySeparatorChar), StringComparison.OrdinalIgnoreCase));
         string oldFileName = Path.GetFileName(fullPath);
-        string newFileName = Path.GetFileName(targetPath);
         int orderIndex = organizer?.ItemOrder.FindIndex(item =>
             item.Equals(oldFileName, StringComparison.OrdinalIgnoreCase)) ?? -1;
         bool wasHidden = _trayHiddenExternalTodos.Contains(fullPath);
         _externalTodoWindows.TryGetValue(fullPath, out TodoWindow? window);
 
-        File.Move(fullPath, targetPath);
-        _externalTodoWindows.Remove(fullPath);
-        _trayHiddenExternalTodos.Remove(fullPath);
-        if (window is not null) _externalTodoWindows[targetPath] = window;
-        if (wasHidden) _trayHiddenExternalTodos.Add(targetPath);
-        if (orderIndex >= 0) organizer!.ItemOrder[orderIndex] = newFileName;
         try
         {
-            if (orderIndex >= 0) await SaveStateAsync();
+            await NoteRenameTransaction.RenameAsync(
+                fullPath,
+                targetPath,
+                () => window?.BeginDirectoryRenameAsync() ?? Task.CompletedTask,
+                () => window?.EndDirectoryRename(),
+                (oldPath, newPath) =>
+                {
+                    _externalTodoWindows.Remove(oldPath);
+                    _trayHiddenExternalTodos.Remove(oldPath);
+                    if (window is not null) _externalTodoWindows[newPath] = window;
+                    if (wasHidden) _trayHiddenExternalTodos.Add(newPath);
+                    if (orderIndex >= 0) organizer!.ItemOrder[orderIndex] = Path.GetFileName(newPath);
+                },
+                newPath => window?.RebindExternalPath(newPath),
+                () => orderIndex >= 0 ? SaveStateAsync() : Task.CompletedTask);
         }
-        catch (Exception saveError)
+        finally
         {
-            try
+            if (organizer is not null && _windows.TryGetValue(organizer.Id, out MainWindow? owner))
             {
-                File.Move(targetPath, fullPath);
+                try { await owner.RefreshNotesAsync(); }
+                catch (Exception ex) { AppLogger.Error($"便携待办改名后刷新失败：{targetPath}", ex); }
             }
-            catch (Exception rollbackError)
-            {
-                AppLogger.Error($"便携待办改名状态保存失败：{targetPath}", saveError);
-                AppLogger.Error($"无法回滚便携待办改名：{targetPath}", rollbackError);
-                window?.RebindExternalPath(targetPath);
-                return targetPath;
-            }
-            if (orderIndex >= 0) organizer!.ItemOrder[orderIndex] = oldFileName;
-            _externalTodoWindows.Remove(targetPath);
-            if (window is not null) _externalTodoWindows[fullPath] = window;
-            _trayHiddenExternalTodos.Remove(targetPath);
-            if (wasHidden) _trayHiddenExternalTodos.Add(fullPath);
-            throw;
         }
 
-        window?.RebindExternalPath(targetPath);
-        if (organizer is not null && _windows.TryGetValue(organizer.Id, out MainWindow? owner))
-        {
-            try { await owner.RefreshNotesAsync(); }
-            catch (Exception ex) { AppLogger.Error($"便携待办改名后刷新失败：{targetPath}", ex); }
-        }
         return targetPath;
     }
 
@@ -811,6 +827,37 @@ public sealed partial class AppHost : IDisposable
         if (_externalTodoWindows.TryGetValue(fullPath, out TodoWindow? todoWindow))
             return await todoWindow.FlushForExitAsync();
         return true;
+    }
+
+    internal void ReclaimNoteWindow(NoteWindow window)
+    {
+        if (IsPreparingUpdate || _exitPreparation.IsActive || window.IsVisible) return;
+        if (window.ExternalPath is { } path)
+        {
+            string fullPath = Path.GetFullPath(path);
+            if (_trayHiddenExternalNotes.Contains(fullPath)) return;
+            if (!_externalNoteWindows.TryGetValue(fullPath, out NoteWindow? current) || !ReferenceEquals(current, window)) return;
+            _externalNoteWindows.Remove(fullPath);
+            window.ClosePermanentlyWithoutSave();
+            AppLogger.Lifecycle("note-reclaimed-idle", "kind=portable");
+            return;
+        }
+        if (_trayHiddenNotes.Contains(window.Id)) return;
+        if (!_noteWindows.TryGetValue(window.Id, out NoteWindow? currentNote) || !ReferenceEquals(currentNote, window)) return;
+        _noteWindows.Remove(window.Id);
+        window.ClosePermanentlyWithoutSave();
+        AppLogger.Lifecycle("note-reclaimed-idle", "kind=legacy");
+    }
+
+    internal void ReclaimTodoWindow(TodoWindow window)
+    {
+        if (IsPreparingUpdate || _exitPreparation.IsActive || window.IsVisible) return;
+        string fullPath = Path.GetFullPath(window.ExternalPath);
+        if (_trayHiddenExternalTodos.Contains(fullPath)) return;
+        if (!_externalTodoWindows.TryGetValue(fullPath, out TodoWindow? current) || !ReferenceEquals(current, window)) return;
+        _externalTodoWindows.Remove(fullPath);
+        window.ClosePermanentlyWithoutSave();
+        AppLogger.Lifecycle("todo-reclaimed-idle");
     }
 
     internal void ClosePortableWindowWithoutSave(string path)
@@ -931,6 +978,7 @@ public sealed partial class AppHost : IDisposable
         return new NoteWindowPlacement
         {
             MonitorDevice = display.Device,
+            MonitorId = string.IsNullOrWhiteSpace(display.MonitorId) ? null : display.MonitorId,
             XDip = (bounds.Left - display.Work.Left) / display.Scale,
             YDip = (bounds.Top - display.Work.Top) / display.Scale,
             WidthDip = bounds.Width / display.Scale,
@@ -960,6 +1008,7 @@ public sealed partial class AppHost : IDisposable
         return new PortableNotePlacement
         {
             MonitorDevice = display.Device,
+            MonitorId = string.IsNullOrWhiteSpace(display.MonitorId) ? null : display.MonitorId,
             XDip = (bounds.Left - display.Work.Left) / display.Scale,
             YDip = (bounds.Top - display.Work.Top) / display.Scale,
             WidthDip = bounds.Width / display.Scale,
@@ -975,6 +1024,7 @@ public sealed partial class AppHost : IDisposable
         Placement = note.Placement is null ? null : new PortableNotePlacement
         {
             MonitorDevice = note.Placement.MonitorDevice,
+            MonitorId = string.IsNullOrWhiteSpace(note.Placement.MonitorId) ? null : note.Placement.MonitorId,
             XDip = note.Placement.XDip,
             YDip = note.Placement.YDip,
             WidthDip = note.Placement.WidthDip,
@@ -988,6 +1038,7 @@ public sealed partial class AppHost : IDisposable
         : new NoteWindowPlacement
         {
             MonitorDevice = placement.MonitorDevice,
+            MonitorId = string.IsNullOrWhiteSpace(placement.MonitorId) ? null : placement.MonitorId,
             XDip = placement.XDip,
             YDip = placement.YDip,
             WidthDip = placement.WidthDip,
@@ -1042,7 +1093,7 @@ public sealed partial class AppHost : IDisposable
             OrganizerVisualChange.PlacementMode | OrganizerVisualChange.CompactScale);
         if (error is not null) return error;
         await SaveStateAsync();
-        Console.RefreshAll(id);
+        RefreshLoadedSettings(id);
         return null;
     }
 
@@ -1057,7 +1108,7 @@ public sealed partial class AppHost : IDisposable
         string? error = ApplyOrganizerRuntime(edited, OrganizerVisualChange.ExpandedContentMode);
         if (error is not null) return error;
         await SaveStateAsync();
-        Console.RefreshAll(id);
+        RefreshLoadedSettings(id);
         return null;
     }
 
@@ -1109,8 +1160,13 @@ public sealed partial class AppHost : IDisposable
         current.DockEdge = edited.DockEdge;
         if (current.PlacementMode == OrganizerPlacementMode.Dock)
             DockSettings.Apply(current, edited.DockOrientation, edited.DockIconSizeDip, edited.DockSpacingFactor);
-        if (edited.PlacementMode == OrganizerPlacementMode.Station && edited.Position is not null)
+        if (edited.PlacementMode == OrganizerPlacementMode.Station &&
+            edited.Position is not null &&
+            (previousMode != OrganizerPlacementMode.Station ||
+             (changes & (OrganizerVisualChange.Docking | OrganizerVisualChange.PlacementMode)) != 0))
+        {
             current.Position = edited.Position;
+        }
         current.Layout = new OrganizerLayout { Mode = edited.Layout.Mode, Rows = edited.Layout.Rows, Columns = edited.Layout.Columns };
         current.CompactScale = edited.CompactScale;
         if (sameContentMode && !uniformCompactEditing)
@@ -1151,7 +1207,7 @@ public sealed partial class AppHost : IDisposable
                 ((changes & (OrganizerVisualChange.Docking | OrganizerVisualChange.PlacementMode)) != 0);
             if (enteringStation || movingStation)
             {
-                DisplayInfo stationDisplay = DisplayPlacementService.GetDisplay(current.Position?.MonitorDevice);
+                DisplayInfo stationDisplay = DisplayPlacementService.GetDisplay(current.Position?.MonitorDevice, current.Position?.MonitorId);
                 NativeMethods.RECT anchor = DisplayPlacementService.CalculateStationAnchor(stationDisplay, current.DockEdge);
                 current.Position = DisplayPlacementService.Capture(anchor);
                 window.ApplyDefinition(changes & ~(OrganizerVisualChange.CompactScale | OrganizerVisualChange.NameScale | OrganizerVisualChange.PlacementMode | OrganizerVisualChange.Docking));
@@ -1167,7 +1223,7 @@ public sealed partial class AppHost : IDisposable
             {
                 NativeMethods.RECT currentBounds = window.CompactBounds;
                 DisplayInfo display = previousMode == OrganizerPlacementMode.Station
-                    ? DisplayPlacementService.GetDisplay(previousPosition?.MonitorDevice)
+                    ? DisplayPlacementService.GetDisplay(previousPosition?.MonitorDevice, previousPosition?.MonitorId)
                     : DisplayPlacementService.ForBounds(currentBounds);
                 NativeMethods.RECT stationAnchor = DisplayPlacementService.CalculateStationAnchor(display, current.DockEdge, previousPosition);
                 var center = new NativeMethods.POINT
@@ -1196,7 +1252,7 @@ public sealed partial class AppHost : IDisposable
 
             if (previousMode == OrganizerPlacementMode.Station && current.PlacementMode == OrganizerPlacementMode.Floating)
             {
-                DisplayInfo display = DisplayPlacementService.GetDisplay(previousPosition?.MonitorDevice);
+                DisplayInfo display = DisplayPlacementService.GetDisplay(previousPosition?.MonitorDevice, previousPosition?.MonitorId);
                 int width = Math.Max(1, (int)Math.Round(OrganizerLimits.CompactWindowWidthDip * current.CompactScale * display.Scale));
                 int height = Math.Max(1, (int)Math.Round(OrganizerLimits.CompactWindowHeightDip * current.CompactScale * display.Scale));
                 NativeMethods.RECT[] occupied = _windows.Values
@@ -1229,15 +1285,50 @@ public sealed partial class AppHost : IDisposable
         return FindPositionedPlacement(display, center, organizerId, compactScale);
     }
 
-    internal DesktopGridPlacement? FindCurrentPositionedPlacement(Guid organizerId, NativeMethods.RECT currentBounds)
+    internal async Task<DesktopGridPlacement?> FindCurrentPositionedPlacementAsync(Guid organizerId, NativeMethods.RECT currentBounds)
     {
+        OrganizerDefinition? organizer = State.Organizers.FirstOrDefault(item => item.Id == organizerId);
+        if (organizer is null) return null;
         DisplayInfo display = DisplayPlacementService.ForBounds(currentBounds);
+        double compactScale = organizer.CompactScale;
+        DesktopGridSnapshot snapshot = await _desktopGrid.ReadSnapshotAsync(display);
+        if (!snapshot.ExplorerPositionsAvailable && snapshot.DesktopIconCenters.Count == 0)
+        {
+            return null;
+        }
+        double scale = Math.Min(compactScale, DesktopGridService.CalculatePositionedCompactScale(snapshot));
+        (_, _, int tileSize) = DesktopGridService.CalculatePositionedWindowSize(snapshot, scale);
         var center = new NativeMethods.POINT
         {
             X = currentBounds.Left + currentBounds.Width / 2,
-            Y = currentBounds.Top + currentBounds.Height / 2
+            Y = currentBounds.Top + tileSize / 2
         };
+        NativeMethods.RECT[] occupied = _windows.Values
+            .Where(window => window.OrganizerId != organizerId && window.HasInitializedPlacementBounds)
+            .Where(window => State.Organizers.FirstOrDefault(item => item.Id == window.OrganizerId) is
+                { PlacementMode: OrganizerPlacementMode.Positioned, ContainerOrganizerId: null })
+            .Select(window => window.CompactBounds)
+            .Where(bounds => bounds.Width > 0 && bounds.Height > 0)
+            .ToArray();
+        return DesktopGridService.Find(snapshot, occupied, center, compactScale);
+    }
+
+    internal DesktopGridPlacement? FindCurrentPositionedPlacement(Guid organizerId, NativeMethods.RECT currentBounds)
+    {
+        DisplayInfo display = DisplayPlacementService.ForBounds(currentBounds);
         double compactScale = State.Organizers.First(item => item.Id == organizerId).CompactScale;
+        DesktopGridSnapshot snapshot = ReadGridSnapshot(display);
+        if (!snapshot.ExplorerPositionsAvailable && snapshot.DesktopIconCenters.Count == 0)
+        {
+            return null;
+        }
+        double scale = Math.Min(compactScale, DesktopGridService.CalculatePositionedCompactScale(snapshot));
+        (_, _, int tileSize) = DesktopGridService.CalculatePositionedWindowSize(snapshot, scale);
+        var center = new NativeMethods.POINT
+        {
+            X = currentBounds.Left + currentBounds.Width / 2,
+            Y = currentBounds.Top + tileSize / 2
+        };
         return FindPositionedPlacement(display, center, organizerId, compactScale);
     }
 
@@ -1532,17 +1623,17 @@ public sealed partial class AppHost : IDisposable
         }
         if (previousContainerId is Guid previousStationId && _windows.TryGetValue(previousStationId, out MainWindow? previousStation))
             await previousStation.RefreshContainedOrganizerItemsAsync();
-        Console.RefreshAll();
+        RefreshLoadedSettings();
         return outcome;
     }
 
     public void RecreateStorage(Guid id)
     {
         if (_windows.TryGetValue(id, out MainWindow? window)) window.RecreateStorage();
-        Console.RefreshAll(id);
+        RefreshLoadedSettings(id);
     }
 
-    internal void UpdateGlobalTheme(
+    internal bool UpdateGlobalTheme(
         ThemeTarget target,
         uint colorArgb,
         double transparency,
@@ -1563,9 +1654,10 @@ public sealed partial class AppHost : IDisposable
             solidOpacity,
             fullyTransparent,
             material);
-        if (previous == theme) return;
+        if (previous == theme) return false;
         settings.SetTheme(target, theme);
-        ThemeChanged?.Invoke(this, EventArgs.Empty);
+        ThemeChanged?.Invoke(target);
+        return true;
     }
 
     public async Task SetStartupAsync(bool enabled)
@@ -1609,7 +1701,7 @@ public sealed partial class AppHost : IDisposable
             State.GlobalSettings.DefaultStorageDirectory = previous;
             throw;
         }
-        Console.RefreshAll();
+        RefreshLoadedSettings();
 
     }
 
@@ -1618,7 +1710,7 @@ public sealed partial class AppHost : IDisposable
         if (!Enum.IsDefined(language)) language = AppLanguage.ChineseSimplified;
         if (State.GlobalSettings.Language == language)
         {
-            Console.ApplyLanguage();
+            Console?.ApplyLanguage();
             return;
         }
         AppLanguage previous = State.GlobalSettings.Language;
@@ -1635,13 +1727,13 @@ public sealed partial class AppHost : IDisposable
             throw;
         }
         RefreshFolderContextMenuLabel();
-        Console.ApplyLanguage();
+        Console?.ApplyLanguage();
         foreach (MainWindow window in _windows.Values) window.ApplyLanguage();
         foreach (NoteWindow window in _noteWindows.Values) window.ApplyLanguage();
         foreach (NoteWindow window in _externalNoteWindows.Values) window.ApplyLanguage();
         foreach (TodoWindow window in _externalTodoWindows.Values) window.ApplyLanguage();
         _tray?.ApplyLanguage();
-        Console.RefreshAll();
+        RefreshLoadedSettings();
 
     }
 
@@ -1730,11 +1822,15 @@ public sealed partial class AppHost : IDisposable
             .FirstOrDefault(ancestor => ancestor is not null);
     }
 
-    internal bool HasExpandedContainedChild(Guid containerId) =>
-        _windows.Values.Any(window =>
-            window.OrganizerId != containerId &&
-            OrganizerContainment.IsAncestor(State.Organizers, containerId, window.OrganizerId) &&
-            window.IsExpanded);
+    internal bool HasExpandedContainedChild(Guid containerId)
+    {
+        foreach (MainWindow window in _windows.Values)
+        {
+            if (window.IsExpanded && window.ContainerOrganizerId is not null && window.OrganizerId != containerId &&
+                OrganizerContainment.IsAncestor(State.Organizers, containerId, window.OrganizerId)) return true;
+        }
+        return false;
+    }
 
     internal bool ContainsExpandedContainedChildPoint(Guid containerId, NativeMethods.POINT point) =>
         _windows.Values.Any(window =>
@@ -1928,7 +2024,7 @@ public sealed partial class AppHost : IDisposable
         try
         {
             await RefreshContainmentParentsAsync([parent.Id]);
-            Console.RefreshAll(organizer.Id);
+            RefreshLoadedSettings(organizer.Id);
         }
         catch (Exception ex)
         {
@@ -1985,7 +2081,7 @@ public sealed partial class AppHost : IDisposable
         try
         {
             await RefreshContainmentParentsAsync([move.PreviousContainerId, containerId]);
-            Console.RefreshAll(organizer.Id);
+            RefreshLoadedSettings(organizer.Id);
         }
         catch (Exception ex)
         {
@@ -2011,7 +2107,7 @@ public sealed partial class AppHost : IDisposable
 
     public void OpenConsole(Guid? organizerId = null)
     {
-        _ = _dispatcher.TryEnqueue(() => Console.ShowAndActivate(organizerId));
+        _ = _dispatcher.TryEnqueue(() => ShowSettingsWindow(organizerId));
     }
 
     public void NotifyTransparencyFallback()
@@ -2029,10 +2125,11 @@ public sealed partial class AppHost : IDisposable
     {
         DesktopGridSnapshot snapshot = ReadGridSnapshot(display);
         NativeMethods.RECT[] occupied = _windows.Values
-            .Where(window => window.OrganizerId != excludeId)
+            .Where(window => window.OrganizerId != excludeId && window.HasInitializedPlacementBounds)
             .Where(window => State.Organizers.First(item => item.Id == window.OrganizerId) is
                 { PlacementMode: OrganizerPlacementMode.Positioned, ContainerOrganizerId: null })
             .Select(window => window.CompactBounds)
+            .Where(bounds => bounds.Width > 0 && bounds.Height > 0)
             .ToArray();
         return DesktopGridService.Find(snapshot, occupied, desiredCenter, compactScale);
     }
@@ -2040,23 +2137,41 @@ public sealed partial class AppHost : IDisposable
     private bool NormalizePositionedPlacementsOnStartup()
     {
         IReadOnlyList<DisplayInfo> displays = DisplayPlacementService.GetDisplays();
-        DisplayInfo primary = displays.FirstOrDefault(display => display.Monitor.Left == 0 && display.Monitor.Top == 0) ?? displays.First();
         var occupied = new List<NativeMethods.RECT>();
         bool changed = false;
         foreach (OrganizerDefinition organizer in State.Organizers.Where(item =>
                      item.PlacementMode == OrganizerPlacementMode.Positioned && item.ContainerOrganizerId is null))
         {
-            DisplayInfo display = displays.FirstOrDefault(item => string.Equals(item.Device, organizer.Position?.MonitorDevice, StringComparison.OrdinalIgnoreCase)) ?? primary;
+            DisplayInfo display = DisplayPlacementService.ResolveDisplay(
+                displays,
+                organizer.Position?.MonitorId,
+                organizer.Position?.MonitorDevice,
+                out bool isFallback);
+            if (isFallback)
+            {
+                // Preserve saved monitor position while its physical monitor is offline at startup.
+                continue;
+            }
+            if (DisplayPlacementService.BackfillMonitorIdentity(organizer.Position, display, isFallback: false))
+            {
+                changed = true;
+            }
             DesktopGridSnapshot snapshot = ReadGridSnapshot(display);
+            if (!snapshot.ExplorerPositionsAvailable && snapshot.DesktopIconCenters.Count == 0 &&
+                DisplayPlacementService.HasSavedLocation(organizer.Position))
+            {
+                // Early --startup before Explorer populates desktop icons: keep saved position intact.
+                continue;
+            }
             double scale = Math.Min(
                 organizer.CompactScale,
                 DesktopGridService.CalculatePositionedCompactScale(snapshot));
-            (int width, int height, _) = DesktopGridService.CalculatePositionedWindowSize(snapshot, scale);
+            (int width, int height, int tileSize) = DesktopGridService.CalculatePositionedWindowSize(snapshot, scale);
             NativeMethods.RECT desired = DisplayPlacementService.RestoreToDisplay(organizer.Position, display, width, height);
             var center = new NativeMethods.POINT
             {
                 X = desired.Left + desired.Width / 2,
-                Y = desired.Top + desired.Height / 2
+                Y = desired.Top + tileSize / 2
             };
             DesktopGridPlacement? placement = DesktopGridService.Find(
                 snapshot,
@@ -2069,28 +2184,50 @@ public sealed partial class AppHost : IDisposable
                 continue;
             }
             occupied.Add(placement.Bounds);
-            if (!RectsEqual(desired, placement.Bounds)) changed = true;
-            organizer.Position = DisplayPlacementService.Capture(placement.Bounds);
+            if (!RectsEqual(desired, placement.Bounds))
+            {
+                changed = true;
+                organizer.Position = DisplayPlacementService.Capture(placement.Bounds);
+            }
         }
         return changed;
     }
 
     private bool NormalizeStationPlacementsOnStartup()
     {
+        IReadOnlyList<DisplayInfo> displays = DisplayPlacementService.GetDisplays();
         bool changed = false;
         foreach (OrganizerDefinition organizer in State.Organizers.Where(item => item.PlacementMode == OrganizerPlacementMode.Station))
         {
-            DisplayInfo display = DisplayPlacementService.GetDisplay(organizer.Position?.MonitorDevice);
+            DisplayInfo display = DisplayPlacementService.ResolveDisplay(
+                displays,
+                organizer.Position?.MonitorId,
+                organizer.Position?.MonitorDevice,
+                out bool isFallback);
+            if (isFallback)
+            {
+                // Preserve saved station position while its physical monitor is offline.
+                continue;
+            }
+            if (DisplayPlacementService.BackfillMonitorIdentity(organizer.Position, display, isFallback: false))
+            {
+                changed = true;
+            }
             WidgetPosition normalized = DisplayPlacementService.Capture(
                 DisplayPlacementService.CalculateStationAnchor(display, organizer.DockEdge, organizer.Position));
-            if (!PositionsEqual(organizer.Position, normalized)) changed = true;
-            organizer.Position = normalized;
+            if (!PositionsEqual(organizer.Position, normalized))
+            {
+                changed = true;
+                organizer.Position = normalized;
+            }
         }
         return changed;
     }
 
     private static bool PositionsEqual(WidgetPosition? first, WidgetPosition second) =>
-        first is not null && string.Equals(first.MonitorDevice, second.MonitorDevice, StringComparison.OrdinalIgnoreCase) &&
+        first is not null &&
+        string.Equals(first.MonitorDevice, second.MonitorDevice, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(first.MonitorId ?? string.Empty, second.MonitorId ?? string.Empty, StringComparison.OrdinalIgnoreCase) &&
         Math.Abs(first.XDip - second.XDip) < .01 && Math.Abs(first.YDip - second.YDip) < .01;
 
     private DesktopGridSnapshot ReadGridSnapshot(DisplayInfo display)
@@ -2271,6 +2408,7 @@ public sealed partial class AppHost : IDisposable
             snapshot.Position = item.Position is null ? null : new WidgetPosition
             {
                 MonitorDevice = item.Position.MonitorDevice,
+                MonitorId = item.Position.MonitorId,
                 XDip = item.Position.XDip,
                 YDip = item.Position.YDip,
                 SavedWorkAreaWidthDip = item.Position.SavedWorkAreaWidthDip,
@@ -2332,7 +2470,7 @@ public sealed partial class AppHost : IDisposable
             State.GlobalSettings.EdgeGlowEnabled = previous;
             throw;
         }
-        ThemeChanged?.Invoke(this, EventArgs.Empty);
+        ThemeChanged?.Invoke(null);
     }
 
     public async Task SetExclusiveExpansionAsync(bool enabled)
@@ -2446,6 +2584,25 @@ public sealed partial class AppHost : IDisposable
         $"organizers={_windows.Count} notes={_noteWindows.Count + _externalNoteWindows.Count} " +
         $"todos={_externalTodoWindows.Count} exiting={_exitPreparation.IsActive}";
 
+    private async Task PersistStateBeforeExitAsync(bool forUpdate)
+    {
+        MainWindow[] pending = _windows.Values.Where(window => window.SuspendInteractionSaveForExit()).ToArray();
+        try
+        {
+            await _stateStore.WaitForPendingSavesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            if (forUpdate || pending.Length > 0)
+            {
+                await SaveStateAsync();
+                await _stateStore.WaitForPendingSavesAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+        catch
+        {
+            foreach (MainWindow window in pending) window.RestoreInteractionSaveAfterExitFailure();
+            throw;
+        }
+    }
+
     public Task ExitAsync(string source = "app") => ExitCoreAsync(source, null);
     internal Task<bool> ExitForUpdateAsync(Func<Task> handoff) => ExitCoreAsync("update", handoff);
     private async Task<bool> ExitCoreAsync(string source, Func<Task>? handoff)
@@ -2457,7 +2614,7 @@ public sealed partial class AppHost : IDisposable
         try
         {
         AppLogger.Lifecycle("exit-begin", $"source={source} {LifecycleWindowCounts()}");
-        if (TransferQueue.IsActive && !await Console.ConfirmCancelTransferAndExitAsync())
+        if (TransferQueue.IsActive && !await ConfirmCancelActiveTransferForExitAsync())
         {
             AppLogger.Lifecycle("exit-cancelled", $"source={source} reason=transfer-confirmation");
             return false;
@@ -2465,24 +2622,36 @@ public sealed partial class AppHost : IDisposable
         if (!await attempt.WaitForTransfersAsync(TimeSpan.FromSeconds(5)))
         {
             AppLogger.Record(DiagnosticArea.Lifecycle, DiagnosticStage.Failed, exception: new TimeoutException());
-            Console.ShowExitPending();
+            EnsureSettingsWindow().ShowExitPending();
             return false;
         }
+        // Release active resize sessions before any save waits for their final values.
+        foreach (MainWindow window in _windows.Values.ToArray()) window.FinishResizeForExit();
         if (handoff is not null)
         {
-            frozen = new UpdateWindowInput(_windows.Values.Cast<Window>().Concat(_noteWindows.Values).Concat(_externalNoteWindows.Values).Concat(_externalTodoWindows.Values).Append(Console).Distinct());
+            IEnumerable<Window> opened = _windows.Values.Cast<Window>().Concat(_noteWindows.Values)
+                .Concat(_externalNoteWindows.Values).Concat(_externalTodoWindows.Values);
+            if (Console is { } settings) opened = opened.Append(settings);
+            frozen = new UpdateWindowInput(opened.Distinct());
             await _externalNoteOpenGate.WaitAsync();
             _externalNoteOpenGate.Release();
         }
-        if (!await Console.FlushPendingThemeSaveAsync())
+        if (Console is { } placementSettings) await placementSettings.FlushPendingPlacementAsync();
+        if (Console is { } openSettings && !await openSettings.FlushPendingThemeSaveAsync())
         {
             AppLogger.Lifecycle("exit-cancelled", $"source={source} reason=theme-save");
             return false;
         }
-        if (!await Console.FlushPendingManageChangesAsync())
+        if (Console is { } managing && !await managing.FlushPendingManageChangesAsync())
         {
             AppLogger.Lifecycle("exit-cancelled", $"source={source} reason=manage-save");
-            Console.ShowAndActivate();
+            managing.ShowAndActivate();
+            return false;
+        }
+        if (!await FlushStandaloneDockChangesAsync())
+        {
+            if (Console is { } activeSettings) activeSettings.ShowExitPending();
+            else _ = ShowStandaloneDockWarningAsync(AppStrings.Get("ExitPendingTitle"), AppStrings.Get("ExitPendingMessage"));
             return false;
         }
 
@@ -2506,15 +2675,16 @@ public sealed partial class AppHost : IDisposable
             return false;
         }
 
-        if (handoff is not null)
-        {
-            await SaveStateAsync();
-            await handoff();
-        }
+        await DismissStandaloneDockWarningAsync();
+        await PersistStateBeforeExitAsync(handoff is not null);
+        if (handoff is not null) await handoff();
         AppLogger.Lifecycle("exit-commit", $"source={source} {LifecycleWindowCounts()}");
         attempt.Commit();
         Updates.Dispose();
         ShellLauncher.Dispose();
+        IconCache.Dispose();
+        _organizerDragHoverHold?.Dispose();
+        _organizerDragHoverHold = null;
         foreach (NoteWindow window in noteWindows) window.ClosePermanentlyWithoutSave();
         foreach (TodoWindow window in todoWindows) window.ClosePermanentlyWithoutSave();
         _noteWindows.Clear();
@@ -2522,8 +2692,11 @@ public sealed partial class AppHost : IDisposable
         _externalTodoWindows.Clear();
         foreach (MainWindow window in _windows.Values.ToArray()) window.ClosePermanently();
         _windows.Clear();
+        _displayChangeDebounceTimer?.Stop();
+        DisposePointerPolling();
+        DisposeDockRunningState();
         _tray?.Dispose();
-        Console.ClosePermanently();
+        CloseSettingsAndResidentOwner();
         try { await AppLogger.FlushAsync().WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (TimeoutException) { }
         AppLogger.Lifecycle("exit-application", $"source={source}");
@@ -2535,7 +2708,11 @@ public sealed partial class AppHost : IDisposable
             AppLogger.Error("Exit preparation failed", ex);
             if (attempt.IsCommitted) Application.Current.Exit();
             else if (handoff is not null) throw;
-            else Console.ShowExitPending();
+            else
+            {
+                try { EnsureSettingsWindow().ShowExitPending(); }
+                catch (Exception error) { StartupFailure.Show(error); }
+            }
             return attempt.IsCommitted;
         }
         finally
@@ -2545,6 +2722,82 @@ public sealed partial class AppHost : IDisposable
                 IsPreparingUpdate = false;
                 frozen?.Dispose();
             }
+        }
+    }
+
+    internal void QueueDisplayTopologyRefresh()
+    {
+        if (IsPreparingUpdate || _exitPreparation.IsActive) return;
+        _ = _dispatcher.TryEnqueue(() =>
+        {
+            if (IsPreparingUpdate || _exitPreparation.IsActive) return;
+            if (_displayChangeDebounceTimer is null)
+            {
+                _displayChangeDebounceTimer = _dispatcher.CreateTimer();
+                _displayChangeDebounceTimer.Interval = TimeSpan.FromMilliseconds(250);
+                _displayChangeDebounceTimer.IsRepeating = false;
+                _displayChangeDebounceTimer.Tick += (_, _) => HandleDisplayTopologyChanged();
+            }
+            _displayChangeDebounceTimer.Stop();
+            _displayChangeDebounceTimer.Start();
+        });
+    }
+
+    private void HandleDisplayTopologyChanged()
+    {
+        if (IsPreparingUpdate || _exitPreparation.IsActive) return;
+        DisplayPlacementService.InvalidateDisplayCache();
+        _desktopGrid.InvalidateCache();
+        _ = DisplayPlacementService.GetDisplays(forceRefresh: true);
+        foreach (MainWindow window in _windows.Values.ToArray())
+        {
+            window.HandleDisplayTopologyChanged();
+        }
+        Console?.HandleDisplayTopologyChanged();
+        QueueUnifiedExpandedDisplayRefresh();
+    }
+
+    private void HandleTaskbarRecreated()
+    {
+        if (IsPreparingUpdate || _exitPreparation.IsActive) return;
+        _ = _dispatcher.TryEnqueue(() =>
+        {
+            if (IsPreparingUpdate || _exitPreparation.IsActive) return;
+            _desktopGrid.InvalidateCache();
+            foreach (MainWindow window in _windows.Values.ToArray())
+            {
+                window.HandleTaskbarRecreated();
+            }
+        });
+    }
+
+    private void FlushStateForSystemShutdown()
+    {
+        try
+        {
+            AppLogger.Lifecycle("session-end-flush-begin", LifecycleWindowCounts());
+            foreach (MainWindow window in _windows.Values.ToArray())
+            {
+                window.FinishResizeForExit(saveAsync: false);
+                window.CommitUnifiedWheelEdit();
+                _ = window.SuspendInteractionSaveForExit();
+            }
+            Console?.FlushPlacementSync();
+            _standaloneDockSaveTimer?.Stop();
+            foreach (NoteWindow note in _noteWindows.Values.Concat(_externalNoteWindows.Values).Distinct().ToArray())
+            {
+                note.FlushSyncForSessionEnd();
+            }
+            foreach (TodoWindow todo in _externalTodoWindows.Values.Distinct().ToArray())
+            {
+                todo.FlushSyncForSessionEnd();
+            }
+            _stateStore.SaveImmediateSync(State);
+            AppLogger.Lifecycle("session-end-flush-done", LifecycleWindowCounts());
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Synchronous session-end state flush failed.", ex);
         }
     }
 
@@ -2559,10 +2812,14 @@ public sealed partial class AppHost : IDisposable
             _ = window.InitializeAsync();
             window.SetVisible(true);
         }
+        else if (organizer.ContainerOrganizerId is not null)
+        {
+            window.SetContained(true);
+            _ = window.InitializeAsync();
+        }
         else
         {
             window.Activate();
-            if (organizer.ContainerOrganizerId is not null) window.SetContained(true);
         }
     }
 
@@ -2622,7 +2879,7 @@ public sealed partial class AppHost : IDisposable
                         break;
                     case TrayCommand.ToggleStartup:
                         await SetStartupAsync(!State.GlobalSettings.StartWithWindows);
-                        Console.RefreshAll();
+                        RefreshLoadedSettings();
                         break;
                     case TrayCommand.CancelTransfer:
                         TransferQueue.CancelCurrent();
@@ -2643,14 +2900,24 @@ public sealed partial class AppHost : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         _feedbackDisposed = true;
-        DisposeDockRunningState();
         AppLogger.Lifecycle("host-dispose", LifecycleWindowCounts());
+        _displayChangeDebounceTimer?.Stop();
+        _organizerDragHoverHold?.Dispose();
+        _organizerDragHoverHold = null;
+        DisposePointerPolling();
+        DisposeDockRunningState();
+        Updates?.Dispose();
+        ShellLauncher.Dispose();
+        IconCache.Dispose();
         _tray?.Dispose();
         foreach (NoteWindow window in _noteWindows.Values) _ = window.ClosePermanentlyAsync();
         foreach (NoteWindow window in _externalNoteWindows.Values) _ = window.ClosePermanentlyAsync();
         foreach (TodoWindow window in _externalTodoWindows.Values) _ = window.ClosePermanentlyAsync();
         foreach (MainWindow window in _windows.Values) window.ClosePermanently();
+        CloseSettingsAndResidentOwner();
     }
 }
 

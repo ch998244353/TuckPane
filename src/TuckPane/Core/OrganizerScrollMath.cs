@@ -14,9 +14,20 @@ internal static class OrganizerScrollMath
     internal const double ResponseSeconds = .16;
     internal const int WheelDeltaPerLine = 120;
 
-    internal static double DragEdgeDelta(double pointerY, double viewportHeight, double seconds)
+    internal static double DropEdgeDelta(double pointerX, double pointerY, double viewportWidth,
+        double viewportHeight, double seconds)
     {
-        double edge = Math.Min(48, viewportHeight / 2);
+        if (!(pointerX >= 0 && pointerX <= viewportWidth && pointerY >= 0 && pointerY <= viewportHeight)) return 0;
+        return DragEdgeDelta(pointerY, viewportHeight, seconds, viewportHeight / 4);
+    }
+
+    internal static double DragEdgeDelta(double pointerY, double viewportHeight, double seconds) =>
+        DragEdgeDelta(pointerY, viewportHeight, seconds, viewportHeight / 2);
+
+    private static double DragEdgeDelta(double pointerY, double viewportHeight, double seconds, double edgeHeight)
+    {
+        if (!double.IsFinite(pointerY) || !double.IsFinite(viewportHeight) || !double.IsFinite(seconds)) return 0;
+        double edge = Math.Min(48, edgeHeight);
         if (edge <= 0 || seconds <= 0) return 0;
         double fromEdge = Math.Min(pointerY, viewportHeight - pointerY);
         if (fromEdge >= edge) return 0;

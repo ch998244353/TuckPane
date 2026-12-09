@@ -6,6 +6,7 @@ internal static class TodoRules
 {
     internal static readonly TimeSpan CompletionDelay = TimeSpan.FromSeconds(3);
     internal static readonly TimeSpan FadeDuration = TimeSpan.FromMilliseconds(260);
+    private static readonly TimeSpan CompletionFrame = TimeSpan.FromMilliseconds(16);
 
     internal static string NormalizeText(string? text) =>
         string.Join(' ', (text ?? string.Empty).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
@@ -46,11 +47,18 @@ internal static class TodoRules
     }
 
     internal static int RemoveExpired(PortableTodoDocument document, DateTimeOffset nowUtc)
+        => document.Tasks.RemoveAll(task => IsCompletionExpired(task, nowUtc));
+
+    internal static bool IsCompletionExpired(PortableTodoTask task, DateTimeOffset nowUtc) =>
+        task.Done && task.CompletedAtUtc is { } completed && nowUtc - completed >= CompletionDelay;
+
+    internal static TimeSpan GetNextCompletionUpdate(PortableTodoTask task, DateTimeOffset nowUtc, bool animate)
     {
-        DateTimeOffset now = nowUtc.ToUniversalTime();
-        return document.Tasks.RemoveAll(task => task.Done &&
-            task.CompletedAtUtc is DateTimeOffset completed &&
-            now - completed >= CompletionDelay);
+        if (!task.Done || task.CompletedAtUtc is not { } completed) return TimeSpan.Zero;
+        TimeSpan remaining = CompletionDelay - (nowUtc - completed);
+        if (!animate || remaining <= TimeSpan.Zero) return remaining;
+        if (remaining > FadeDuration) return remaining - FadeDuration;
+        return remaining < CompletionFrame ? remaining : CompletionFrame;
     }
 
     internal static double GetOpacity(PortableTodoTask task, DateTimeOffset nowUtc)

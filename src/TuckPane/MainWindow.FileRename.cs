@@ -36,7 +36,6 @@ public sealed partial class MainWindow
 
         CancelItemReorder();
         _compactClicks.Reset();
-        _catalogRefreshCancellation?.Cancel();
         bool portable = item.Kind is WidgetItemKind.PortableNote or WidgetItemKind.PortableTodo;
         var edit = new FileRenameEdit(border, item, editor, label, content);
         _fileRenameEdit = edit;

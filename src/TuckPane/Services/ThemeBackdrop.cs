@@ -27,6 +27,10 @@ internal sealed class ThemeBackdrop : CompositionBrushBackdrop
     // the flag as if it owned the whole window.
     private static readonly object HostBackdropGate = new();
     private static readonly Dictionary<IntPtr, int> HostBackdropRequestCounts = [];
+    private const string BlurProperty = "Blur.BlurAmount";
+    private const string TintOpacityProperty = "TintOpacity.Opacity";
+    private const string TintColorProperty = "TintColor.Color";
+    private static readonly string[] GlassProperties = [BlurProperty, TintOpacityProperty, TintColorProperty];
 
     private ThemeValues _theme;
     private ThemeCompositionPlan _plan;
@@ -46,6 +50,7 @@ internal sealed class ThemeBackdrop : CompositionBrushBackdrop
     private Wuc.CompositionBackdropBrush? _backdropBrush;
     private WindowMessageMonitor? _messageMonitor;
     private bool _hostBackdropCapabilityAvailable;
+    private bool _glassPropertiesUnavailable;
     private IntPtr _registeredHostBackdropHwnd;
     private SystemBackdropElement? _surfaceHost;
     private DispatcherQueue? _dispatcher;
@@ -206,12 +211,48 @@ internal sealed class ThemeBackdrop : CompositionBrushBackdrop
         // Surface decoration does not own the sampled desktop or its GPU graph.
         _theme = theme;
         if (_hasTheme && _plan == next) return;
+        ThemeCompositionPlan previous = _plan;
         _hasTheme = true;
         _plan = next;
         if (_target is not null && _compositor is not null)
         {
+            if (TryUpdateConnectedBrush(previous)) return;
             UpdateHostBackdropCapability();
             ReplaceConnectedBrush();
+        }
+    }
+
+    private bool TryUpdateConnectedBrush(ThemeCompositionPlan previous)
+    {
+        Wuc.CompositionBrush? source = _maskedSourceBrush ?? _currentBrush;
+        try
+        {
+            if (!previous.RequiresHostBackdrop && !_plan.RequiresHostBackdrop &&
+                source is Wuc.CompositionColorBrush color)
+            {
+                color.Color = ThemePalette.WithOpacity(_plan.TintColor, _plan.TintOpacity);
+                return true;
+            }
+
+            if (_material != ThemeBackdropMaterial.Theme || _glassPropertiesUnavailable || !_hostBackdropCapabilityAvailable ||
+                !previous.RequiresHostBackdrop || !_plan.RequiresHostBackdrop ||
+                previous.LuminosityOpacity != _plan.LuminosityOpacity ||
+                previous.LuminosityColor != _plan.LuminosityColor ||
+                source is not Wuc.CompositionEffectBrush effect)
+                return false;
+
+            // Blur, opacity and tint share the current backdrop, mask and graph.
+            Wuc.CompositionPropertySet properties = effect.Properties;
+            if (previous.BlurAmount != _plan.BlurAmount) properties.InsertScalar(BlurProperty, _plan.BlurAmount);
+            if (previous.TintOpacity != _plan.TintOpacity) properties.InsertScalar(TintOpacityProperty, _plan.TintOpacity);
+            if (previous.TintColor != _plan.TintColor) properties.InsertColor(TintColorProperty, _plan.TintColor);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (source is Wuc.CompositionEffectBrush) _glassPropertiesUnavailable = true;
+            AppLogger.Error("调整玻璃参数失败，重新创建背景。", ex);
+            return false;
         }
     }
 
@@ -230,6 +271,7 @@ internal sealed class ThemeBackdrop : CompositionBrushBackdrop
         if (_targets is null || _detached)
             throw new InvalidOperationException("Attach the backdrop to its local surface before connecting.");
         if (_targets.IsConnected(connectedTarget)) return;
+        _glassPropertiesUnavailable = false;
         _targets.Connect(connectedTarget);
         _target = connectedTarget;
         try
@@ -326,6 +368,7 @@ internal sealed class ThemeBackdrop : CompositionBrushBackdrop
         // then rebuild the graph so availability changes cannot leave an old
         // brush (or stale blur topology) mounted on the target.
         _hwnd = e.Message.Hwnd;
+        _glassPropertiesUnavailable = false;
         UpdateHostBackdropCapability();
         ReplaceConnectedBrush();
     }
@@ -503,7 +546,7 @@ internal sealed class ThemeBackdrop : CompositionBrushBackdrop
             backdrop = compositor.CreateHostBackdropBrush();
             IGraphicsEffect effect = ThemeEffectGraph.Create(
                 _plan, new Wuc.CompositionEffectSourceParameter("Backdrop"));
-            effectBrush = CreateEffectBrush(compositor, effect, backdrop);
+            effectBrush = CreateGlassBrush(compositor, effect, backdrop);
             _backdropBrush = backdrop;
             IsAvailable = true;
             LogBranch(ThemeBackdropBranch.Glass);
@@ -539,12 +582,30 @@ internal sealed class ThemeBackdrop : CompositionBrushBackdrop
         AppLogger.Info(diagnostic);
     }
 
+    private Wuc.CompositionEffectBrush CreateGlassBrush(
+        Wuc.Compositor compositor, IGraphicsEffect effect, Wuc.CompositionBackdropBrush backdrop)
+    {
+        if (_material == ThemeBackdropMaterial.Theme && !_glassPropertiesUnavailable)
+        {
+            try { return CreateEffectBrush(compositor, effect, backdrop, adjustable: true); }
+            catch (Exception ex)
+            {
+                _glassPropertiesUnavailable = true;
+                AppLogger.Error("此背景不支持实时调整参数，保留原有玻璃效果。", ex);
+            }
+        }
+        return CreateEffectBrush(compositor, effect, backdrop, adjustable: false);
+    }
+
     private static Wuc.CompositionEffectBrush CreateEffectBrush(
         Wuc.Compositor compositor,
         IGraphicsEffect effect,
-        Wuc.CompositionBackdropBrush backdrop)
+        Wuc.CompositionBackdropBrush backdrop,
+        bool adjustable)
     {
-        using Wuc.CompositionEffectFactory factory = compositor.CreateEffectFactory(effect);
+        using Wuc.CompositionEffectFactory factory = adjustable
+            ? compositor.CreateEffectFactory(effect, GlassProperties)
+            : compositor.CreateEffectFactory(effect);
         Wuc.CompositionEffectBrush brush = factory.CreateBrush();
         try
         {

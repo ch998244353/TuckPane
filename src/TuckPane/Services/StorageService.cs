@@ -1,6 +1,9 @@
 using TuckPane.Core;
 using TuckPane.Models;
 using Microsoft.Win32;
+using System.ComponentModel;
+using System.IO.Enumeration;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 
@@ -8,6 +11,21 @@ namespace TuckPane.Services;
 
 public sealed class StorageService
 {
+    private static readonly EnumerationOptions CatalogEnumeration = new()
+    {
+        AttributesToSkip = 0,
+        IgnoreInaccessible = false
+    };
+    private static readonly EnumerationOptions ManifestEnumeration = new()
+    {
+        RecurseSubdirectories = true,
+        AttributesToSkip = 0,
+        IgnoreInaccessible = false
+    };
+    private const long ExplorerPreferenceCacheTtlMs = 30_000;
+    private static readonly object ExplorerPreferenceGate = new();
+    private static long _explorerPreferenceExpiresAtMs;
+    private static bool _explorerShowsExtensionsCached = true;
     private readonly string _itemsRoot;
     private readonly string? _ownedContainerPath;
     private readonly bool _exportEmptyDirectory;
@@ -50,11 +68,11 @@ public sealed class StorageService
     {
         cancellationToken.ThrowIfCancellationRequested();
         Directory.CreateDirectory(_itemsRoot);
-        DropValidationResult validation = DropValidator.ValidateBatch(sourcePaths, _itemsRoot, cancellationToken);
+        DropValidationResult validation = DropValidator.ValidateBatch(sourcePaths, _itemsRoot, cancellationToken, out List<string> normalizedSources);
         if (!validation.IsValid) throw new InvalidOperationException(string.Join(Environment.NewLine, validation.Errors));
 
         var outcomes = new List<TransferOutcome>();
-        foreach (string sourcePath in sourcePaths)
+        foreach (string sourcePath in normalizedSources)
         {
             TransferOutcome outcome;
             try
@@ -170,30 +188,45 @@ public sealed class StorageService
         return name;
     }
 
-    public IReadOnlyList<WidgetItem> ReadItems()
+    public IReadOnlyList<WidgetItem> ReadItems() => ReadItems(ExplorerShowsExtensions);
+
+    internal IReadOnlyList<WidgetItem> ReadItems(Func<bool> readExplorerExtensionPreference) =>
+        Directory.Exists(_itemsRoot) ? EnumerateItems(readExplorerExtensionPreference) : [];
+
+    internal IReadOnlyList<WidgetItem>? ReadCatalogItems()
     {
-        if (!Directory.Exists(_itemsRoot)) return [];
+        try { return EnumerateItems(ExplorerShowsExtensions); }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+
+    private IReadOnlyList<WidgetItem> EnumerateItems(Func<bool> readExplorerExtensionPreference)
+    {
         var items = new List<WidgetItem>();
-        foreach (string path in Directory.EnumerateFileSystemEntries(_itemsRoot, "*", SearchOption.TopDirectoryOnly))
+        bool? showFileExtensions = null;
+        var entries = new FileSystemEnumerable<(string Path, string Name, FileAttributes Attributes)>(_itemsRoot,
+            static (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.FileName.ToString(), entry.Attributes),
+            CatalogEnumeration);
+        foreach ((string path, string relativeName, FileAttributes attributes) in entries)
         {
-            string relativeName = Path.GetFileName(path.TrimEnd(Path.DirectorySeparatorChar));
             if (relativeName.StartsWith(".glassfolder-staging-", StringComparison.OrdinalIgnoreCase) ||
-                PortableDocumentCatalogChanges.IsInternalTemporary(relativeName) ||
-                !DropValidator.TryGetKind(path, out WidgetItemKind kind))
-            {
-                continue;
-            }
-            items.Add(new WidgetItem(GetDisplayName(relativeName, kind), path, relativeName, kind));
+                PortableDocumentCatalogChanges.IsInternalTemporary(relativeName)) continue;
+            // Keep the path check for reparse points. Ordinary entries already carry their type.
+            WidgetItemKind kind = DropValidator.GetEnumeratedKind(relativeName, (attributes & FileAttributes.Directory) != 0);
+            if ((attributes & FileAttributes.ReparsePoint) != 0 && !DropValidator.TryGetKind(path, out kind)) continue;
+            bool showFullName = kind == WidgetItemKind.Folder ||
+                (kind == WidgetItemKind.File && (showFileExtensions ??= readExplorerExtensionPreference()));
+            string displayName = showFullName ? relativeName : Path.GetFileNameWithoutExtension(relativeName);
+            items.Add(new WidgetItem(displayName, path, relativeName, kind));
         }
         return items;
     }
 
     public IReadOnlyList<string> ReadUnsupportedNames() => [];
 
-    public async Task<TransferOutcome> ExportToDesktopAsync(
+    public Task<TransferOutcome> ExportToDesktopAsync(
         string windowName,
         IProgress<TransferProgress>? progress,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) => Task.Run<TransferOutcome>(async () =>
     {
         if (!Directory.Exists(_itemsRoot)) return new(_itemsRoot, null, TransferStatus.Moved, AppStrings.Get("StorageMissingDeleted"));
         if (!_exportEmptyDirectory && !Directory.EnumerateFileSystemEntries(_itemsRoot).Any())
@@ -226,7 +259,7 @@ public sealed class StorageService
                 {
                     copied += bytes;
                     progress?.Report(new TransferProgress(windowName, copied, manifest.TotalBytes));
-                }, cancellationToken);
+                }, cancellationToken).ConfigureAwait(false);
                 VerifyEquivalent(_itemsRoot, staging, cancellationToken);
                 cancellationToken.ThrowIfCancellationRequested();
                 Directory.Move(staging, destination);
@@ -251,7 +284,7 @@ public sealed class StorageService
             AppLogger.Error($"导出收纳窗失败：{_itemsRoot}", ex);
             return new(_itemsRoot, null, TransferStatus.Failed, ex.Message);
         }
-    }
+    }, cancellationToken);
 
     public async Task<TransferOutcome> MoveItemToDesktopAsync(
         string sourcePath,
@@ -354,7 +387,7 @@ public sealed class StorageService
         {
             long totalBytes = isDirectory ? BuildManifest(source, cancellationToken).TotalBytes : new FileInfo(source).Length;
             long copiedBytes = 0;
-            Action<int> report = bytes =>
+            Action<long> report = bytes =>
             {
                 copiedBytes += bytes;
                 progress?.Report(new TransferProgress(itemName, copiedBytes, totalBytes));
@@ -363,12 +396,14 @@ public sealed class StorageService
             {
                 await CopyDirectoryAsync(source, staging, report, cancellationToken);
                 VerifyEquivalent(source, staging, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 Directory.Move(staging, destination);
             }
             else
             {
                 await CopyFileAsync(source, staging, report, cancellationToken);
                 if (new FileInfo(source).Length != new FileInfo(staging).Length) throw new IOException(AppStrings.Get("CopySizeMismatch"));
+                cancellationToken.ThrowIfCancellationRequested();
                 File.Move(staging, destination);
             }
             return new(source, destination, TransferStatus.Copied, AppStrings.Get("Copied"));
@@ -440,6 +475,7 @@ public sealed class StorageService
                         progress?.Report(new TransferProgress(itemName, copiedBytes, totalBytes));
                     }, cancellationToken);
                     if (new FileInfo(source).Length != new FileInfo(staging).Length) throw new IOException(AppStrings.Get("CopySizeMismatch"));
+                    cancellationToken.ThrowIfCancellationRequested();
                     File.Move(staging, destination);
                 }
             }
@@ -483,24 +519,35 @@ public sealed class StorageService
         }
     }
 
-    private static string GetDisplayName(string relativeName, WidgetItemKind kind)
+    internal static void InvalidateExplorerPreferencesCache()
     {
-        if (kind is WidgetItemKind.Folder or WidgetItemKind.Shortcut or WidgetItemKind.InternetShortcut or WidgetItemKind.PortableNote or WidgetItemKind.PortableTodo)
-            return Path.GetFileNameWithoutExtension(relativeName);
-        return ExplorerShowsExtensions() ? relativeName : Path.GetFileNameWithoutExtension(relativeName);
+        lock (ExplorerPreferenceGate) _explorerPreferenceExpiresAtMs = 0;
     }
 
     private static bool ExplorerShowsExtensions()
     {
+        long now = Environment.TickCount64;
+        lock (ExplorerPreferenceGate)
+        {
+            if (now < _explorerPreferenceExpiresAtMs) return _explorerShowsExtensionsCached;
+        }
+        bool value;
         try
         {
-            object? hidden = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced")?.GetValue("HideFileExt");
-            return hidden is not int value || value == 0;
+            using RegistryKey? advanced = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+            object? hidden = advanced?.GetValue("HideFileExt");
+            value = hidden is not int hideValue || hideValue == 0;
         }
         catch
         {
-            return true;
+            value = true;
         }
+        lock (ExplorerPreferenceGate)
+        {
+            _explorerShowsExtensionsCached = value;
+            _explorerPreferenceExpiresAtMs = now + ExplorerPreferenceCacheTtlMs;
+        }
+        return value;
     }
 
     private void DeleteEmptyParent()
@@ -527,7 +574,7 @@ public sealed class StorageService
     private static bool IsSharingViolation(IOException exception) =>
         (exception.HResult & 0xFFFF) is 32 or 33;
 
-    private static async Task CopyDirectoryAsync(string source, string destination, Action<int> reportBytes, CancellationToken cancellationToken)
+    private static async Task CopyDirectoryAsync(string source, string destination, Action<long> reportBytes, CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(destination);
         foreach (string directory in Directory.EnumerateDirectories(source, "*", SearchOption.AllDirectories))
@@ -546,21 +593,59 @@ public sealed class StorageService
         }
     }
 
-    private static async Task CopyFileAsync(string source, string destination, Action<int> reportBytes, CancellationToken cancellationToken)
-    {
-        const int BufferSize = 1024 * 1024;
-        byte[] buffer = new byte[BufferSize];
-        await using var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.Read, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await using var output = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None, BufferSize, FileOptions.Asynchronous | FileOptions.SequentialScan);
-        int read;
-        while ((read = await input.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken)) > 0)
+    private static Task CopyFileAsync(string source, string destination, Action<long> reportBytes, CancellationToken cancellationToken) =>
+        Task.Run(() =>
         {
-            await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
-            reportBytes(read);
-        }
-        await output.FlushAsync(cancellationToken);
-        File.SetLastWriteTimeUtc(destination, File.GetLastWriteTimeUtc(source));
+            const uint continueCopy = 0;
+            const uint cancelCopy = 1;
+            const uint failIfExists = 1;
+            cancellationToken.ThrowIfCancellationRequested();
+            // Keep the source stable and let Windows preserve its attributes and named streams.
+            using var sourceGuard = File.OpenHandle(source, FileMode.Open, FileAccess.Read, FileShare.Read);
+            long reported = 0;
+            ExceptionDispatchInfo? reportingFailure = null;
+            bool copied = CopyFileEx(ToExtendedCopyPath(source), ToExtendedCopyPath(destination), (_, _, _, streamBytes, streamNumber, _, _, _, _) =>
+            {
+                if (cancellationToken.IsCancellationRequested) return cancelCopy;
+                // Progress totals count the primary file data, including for folder copies.
+                if (streamNumber == 1 && streamBytes > reported)
+                {
+                    try { reportBytes(streamBytes - reported); }
+                    catch (Exception ex)
+                    {
+                        reportingFailure = ExceptionDispatchInfo.Capture(ex);
+                        return cancelCopy;
+                    }
+                    reported = streamBytes;
+                }
+                return cancellationToken.IsCancellationRequested ? cancelCopy : continueCopy;
+            }, IntPtr.Zero, IntPtr.Zero, failIfExists);
+            int error = Marshal.GetLastPInvokeError();
+            reportingFailure?.Throw();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!copied)
+            {
+                var failure = new Win32Exception(error);
+                throw new IOException(failure.Message, failure);
+            }
+        }, cancellationToken);
+
+    private static string ToExtendedCopyPath(string path)
+    {
+        if (path.Length < 260 || path.StartsWith(@"\\?\", StringComparison.Ordinal) || path.StartsWith(@"\\.\", StringComparison.Ordinal))
+            return path;
+        // Preserve the long paths already accepted by the .NET path and staging operations.
+        return path.StartsWith(@"\\", StringComparison.Ordinal) ? @"\\?\UNC\" + path[2..] : @"\\?\" + path;
     }
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate uint CopyProgress(long totalBytes, long transferredBytes, long streamSize, long streamBytes,
+        uint streamNumber, uint reason, IntPtr source, IntPtr destination, IntPtr data);
+
+    [DllImport("kernel32.dll", EntryPoint = "CopyFileExW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CopyFileEx(string source, string destination, CopyProgress progress,
+        IntPtr data, IntPtr cancel, uint flags);
 
     private static void VerifyEquivalent(string source, string destination, CancellationToken cancellationToken)
     {
@@ -577,19 +662,24 @@ public sealed class StorageService
     {
         var entries = new List<string>();
         long totalBytes = 0;
-        foreach (string directory in Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories))
+        var enumerable = new FileSystemEnumerable<(string FullPath, bool IsDirectory, FileAttributes Attributes, long Length)>(
+            root,
+            static (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.IsDirectory, entry.Attributes, entry.Length),
+            ManifestEnumeration);
+        foreach ((string fullPath, bool isDirectory, FileAttributes attributes, long length) in enumerable)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0) throw new IOException(AppStrings.Format("UnsupportedReparsePathFormat", directory));
-            entries.Add($"D|{Path.GetRelativePath(root, directory)}");
-        }
-        foreach (string file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) throw new IOException(AppStrings.Format("UnsupportedReparsePathFormat", file));
-            long length = new FileInfo(file).Length;
-            totalBytes += length;
-            entries.Add($"F|{Path.GetRelativePath(root, file)}|{length}");
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+                throw new IOException(AppStrings.Format("UnsupportedReparsePathFormat", fullPath));
+            if (isDirectory)
+            {
+                entries.Add($"D|{Path.GetRelativePath(root, fullPath)}");
+            }
+            else
+            {
+                totalBytes += length;
+                entries.Add($"F|{Path.GetRelativePath(root, fullPath)}|{length}");
+            }
         }
         entries.Sort(StringComparer.OrdinalIgnoreCase);
         return new(entries, totalBytes);
@@ -599,13 +689,33 @@ public sealed class StorageService
     {
         try
         {
-            if (Directory.Exists(path)) Directory.Delete(path, recursive: true);
-            else if (File.Exists(path)) File.Delete(path);
+            if (Directory.Exists(path))
+            {
+                try { Directory.Delete(path, recursive: true); }
+                catch (UnauthorizedAccessException)
+                {
+                    var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                    foreach (string file in Directory.EnumerateFiles(path, "*", options)) ClearReadOnly(file);
+                    Directory.Delete(path, recursive: true);
+                }
+            }
+            else if (File.Exists(path))
+            {
+                ClearReadOnly(path);
+                File.Delete(path);
+            }
         }
         catch (Exception ex)
         {
             AppLogger.Error($"无法清理临时路径：{path}", ex);
         }
+    }
+
+    private static void ClearReadOnly(string path)
+    {
+        FileAttributes attributes = File.GetAttributes(path);
+        if ((attributes & (FileAttributes.ReadOnly | FileAttributes.ReparsePoint)) == FileAttributes.ReadOnly)
+            File.SetAttributes(path, attributes & ~FileAttributes.ReadOnly);
     }
 
     private sealed record DirectoryManifest(IReadOnlyList<string> Entries, long TotalBytes);

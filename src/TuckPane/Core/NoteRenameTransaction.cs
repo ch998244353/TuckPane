@@ -12,7 +12,7 @@ internal static class NoteRenameTransaction
         Action<string> rebind,
         Func<Task> persist)
     {
-        // Finish any in-flight write and hold the note's existing save gate until binding settles.
+        // Finish any in-flight write and hold the editor's save gate until binding settles.
         await beginRename();
         try
         {
@@ -34,7 +34,7 @@ internal static class NoteRenameTransaction
                     // The new file still owns the document. Never point the editor at an old-path occupant.
                     rebind(target);
                     throw new IOException(
-                        "The note keeps its new name because saving settings and restoring the original name both failed.",
+                        "The document keeps its new name because saving settings and restoring the original name both failed.",
                         new AggregateException(saveError, rollbackError));
                 }
                 rekey(target, source);

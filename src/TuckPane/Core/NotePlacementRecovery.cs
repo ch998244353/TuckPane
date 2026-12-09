@@ -31,6 +31,7 @@ internal sealed class NotePlacementRecovery(NoteWindowPlacement? initial)
     internal static PortableNotePlacement ToPortable(NoteWindowPlacement value) => new()
     {
         MonitorDevice = value.MonitorDevice,
+        MonitorId = string.IsNullOrWhiteSpace(value.MonitorId) ? null : value.MonitorId,
         XDip = value.XDip,
         YDip = value.YDip,
         WidthDip = value.WidthDip,
@@ -40,6 +41,7 @@ internal sealed class NotePlacementRecovery(NoteWindowPlacement? initial)
     private static NoteWindowPlacement Copy(NoteWindowPlacement value) => new()
     {
         MonitorDevice = value.MonitorDevice,
+        MonitorId = string.IsNullOrWhiteSpace(value.MonitorId) ? null : value.MonitorId,
         XDip = value.XDip,
         YDip = value.YDip,
         WidthDip = value.WidthDip,

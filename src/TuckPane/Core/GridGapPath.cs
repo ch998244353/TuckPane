@@ -44,8 +44,26 @@ internal sealed class GridGapPath
             return true;
         }
 
-        foreach (int slot in FindShortestRoute(GapIndex, target, primaryAxis).Skip(1))
+        // Every occupied row is full except possibly the last. At each step at
+        // least one move toward the target is valid, so the preferred axis can
+        // choose a shortest route without visiting neighboring rows.
+        int row = GapIndex / _columns;
+        int column = GapIndex % _columns;
+        int targetRow = target / _columns;
+        int targetColumn = target % _columns;
+        while (row != targetRow || column != targetColumn)
         {
+            int nextRow = row + Math.Sign(targetRow - row);
+            int nextColumn = column + Math.Sign(targetColumn - column);
+            bool canMoveAcross = nextColumn != column && (long)row * _columns + nextColumn < _count;
+            bool canMoveVertically = nextRow != row && (long)nextRow * _columns + column < _count;
+
+            if (canMoveAcross && (primaryAxis == GridGapPrimaryAxis.Horizontal || !canMoveVertically))
+                column = nextColumn;
+            else
+                row = nextRow;
+
+            int slot = row * _columns + column;
             existing = _slots.IndexOf(slot);
             if (existing >= 0) _slots.RemoveRange(existing + 1, _slots.Count - existing - 1);
             else _slots.Add(slot);
@@ -74,73 +92,9 @@ internal sealed class GridGapPath
     internal int[] CreateVisualIndices()
     {
         var result = new int[_count];
-        for (int original = 0; original < _count; original++) result[original] = GetVisualSlot(original);
-        return result;
-    }
-
-    private int[] FindShortestRoute(int start, int target, GridGapPrimaryAxis primaryAxis)
-    {
-        var previous = new int[_count];
-        Array.Fill(previous, -1);
-        previous[start] = start;
-        var pending = new Queue<int>();
-        pending.Enqueue(start);
-
-        while (pending.Count > 0 && previous[target] < 0)
-        {
-            int current = pending.Dequeue();
-            foreach (int neighbor in OrderedNeighbors(current, target, primaryAxis))
-            {
-                if (previous[neighbor] >= 0) continue;
-                previous[neighbor] = current;
-                pending.Enqueue(neighbor);
-            }
-        }
-
-        if (previous[target] < 0) throw new InvalidOperationException("Occupied grid slots are not connected.");
-        var route = new List<int>();
-        for (int slot = target;; slot = previous[slot])
-        {
-            route.Add(slot);
-            if (slot == start) break;
-        }
-        route.Reverse();
-        return route.ToArray();
-    }
-
-    private IEnumerable<int> OrderedNeighbors(int slot, int target, GridGapPrimaryAxis primaryAxis)
-    {
-        int row = slot / _columns;
-        int column = slot % _columns;
-        int targetRow = target / _columns;
-        int targetColumn = target % _columns;
-        var result = new List<int>(4);
-
-        void Add(int candidateRow, int candidateColumn)
-        {
-            if (candidateRow < 0 || candidateColumn < 0 || candidateColumn >= _columns) return;
-            int candidate = candidateRow * _columns + candidateColumn;
-            if (candidate >= _count || result.Contains(candidate)) return;
-            result.Add(candidate);
-        }
-
-        void AddHorizontalToward() => Add(row, column + Math.Sign(targetColumn - column));
-        void AddVerticalToward() => Add(row + Math.Sign(targetRow - row), column);
-
-        if (primaryAxis == GridGapPrimaryAxis.Horizontal)
-        {
-            if (column != targetColumn) AddHorizontalToward();
-            if (row != targetRow) AddVerticalToward();
-        }
-        else
-        {
-            if (row != targetRow) AddVerticalToward();
-            if (column != targetColumn) AddHorizontalToward();
-        }
-        Add(row, column - 1);
-        Add(row, column + 1);
-        Add(row - 1, column);
-        Add(row + 1, column);
+        for (int index = 0; index < result.Length; index++) result[index] = index;
+        result[_source] = GapIndex;
+        for (int step = 1; step < _slots.Count; step++) result[_slots[step]] = _slots[step - 1];
         return result;
     }
 }

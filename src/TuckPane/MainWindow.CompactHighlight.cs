@@ -65,14 +65,23 @@ public sealed partial class MainWindow
             ? HoverLayoutMath.Transform(item.RowBounds, item.BaseBounds, item.RenderScale, item.Translation, true)
             : item.RowBounds;
         row = row.Intersect(_hoverViewportBounds);
-        _compactHighlight.Width = row.Width;
-        _compactHighlight.Height = row.Height;
-        _compactHighlight.Translation = new Vector3((float)_hoverViewportOrigin.X + row.X,
-            (float)_hoverViewportOrigin.Y + row.Y, 0);
-        _compactHighlight.CornerRadius = host.CornerRadius;
-        _compactHighlight.Background = pressed && ReferenceEquals(host, _hoverPressedHost)
+        if (row.IsEmpty)
+        {
+            if (_compactHighlight.Visibility != Visibility.Collapsed)
+                _compactHighlight.Visibility = Visibility.Collapsed;
+            return;
+        }
+        if (double.IsNaN(_compactHighlight.Width) || Math.Abs(_compactHighlight.Width - row.Width) > 0.05)
+            _compactHighlight.Width = row.Width;
+        if (double.IsNaN(_compactHighlight.Height) || Math.Abs(_compactHighlight.Height - row.Height) > 0.05)
+            _compactHighlight.Height = row.Height;
+        var translation = new Vector3((float)_hoverViewportOrigin.X + row.X, (float)_hoverViewportOrigin.Y + row.Y, 0);
+        if (_compactHighlight.Translation != translation) _compactHighlight.Translation = translation;
+        if (_compactHighlight.CornerRadius != host.CornerRadius) _compactHighlight.CornerRadius = host.CornerRadius;
+        SolidColorBrush targetBrush = pressed && ReferenceEquals(host, _hoverPressedHost)
             ? _pressedItemBrush : _hoveredItemBrush;
-        _compactHighlight.Visibility = row.IsEmpty ? Visibility.Collapsed : Visibility.Visible;
+        if (!ReferenceEquals(_compactHighlight.Background, targetBrush)) _compactHighlight.Background = targetBrush;
+        if (_compactHighlight.Visibility != Visibility.Visible) _compactHighlight.Visibility = Visibility.Visible;
     }
 
     private void ClearCompactRowHighlight(bool forgetPointer = false)

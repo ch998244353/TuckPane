@@ -92,10 +92,8 @@ public sealed partial class MainWindow : IExpansionModeView
         ApplyBounds(visibleBounds, show: true, preserveZOrder: true);
         _desktopLayer?.SetExpanded(_expanded, showWindow: false);
         UpdateCanvasResizeEdgeWindows(show: _expanded);
-        if (_expanded) _canvasResizeInputTimer.Start();
-        else
+        if (!_expanded)
         {
-            _canvasResizeInputTimer.Stop();
             _host.NotifyCollapsed(this);
         }
     }
@@ -128,11 +126,9 @@ public sealed partial class MainWindow : IExpansionModeView
         if (_expanded)
         {
             _host.NotifyPermanentExpanded(this);
-            _canvasResizeInputTimer.Start();
         }
         else
         {
-            _canvasResizeInputTimer.Stop();
             _host.NotifyCollapsed(this);
         }
     }

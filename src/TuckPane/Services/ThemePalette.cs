@@ -35,8 +35,6 @@ internal static class ThemePalette
     internal const float OrganizerGlassOuterEdgeThicknessDip = 1.25f;
     internal const float OrganizerGlassInnerEdgeThicknessDip = .75f;
     internal const float OrganizerGlassInnerEdgeInsetDip = 1.5f;
-    internal const float GlassEdgeHighlightThicknessDip = 2.75f;
-    internal const float GlassEdgeTextureThicknessDip = 1.25f;
     internal const float GlassEdgeMinimumOpacity = .92f;
 
     private const float GlassBlurAmount = 40;
@@ -133,49 +131,6 @@ internal static class ThemePalette
 
     internal static float EdgeOpacity(ThemeValues theme) => theme.FullyTransparent ? 0 : GlassEdgeMinimumOpacity;
 
-    internal static IReadOnlyList<(float Offset, Color Color)> GlassHighlightStops { get; } =
-    [
-        (0f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.38f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.49f, ColorHelper.FromArgb(42, 255, 255, 255)),
-        (.58f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (1f, ColorHelper.FromArgb(0, 255, 255, 255))
-    ];
-
-    // A restrained arc-like sheen used by local glass surfaces.  The broad
-    // low-alpha band keeps the effect legible on both light and dark themes
-    // without introducing another backdrop or bitmap resource.
-    internal static IReadOnlyList<(float Offset, Color Color)> GlassArcStops { get; } =
-    [
-        (0f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.16f, ColorHelper.FromArgb(18, 255, 255, 255)),
-        (.28f, ColorHelper.FromArgb(34, 255, 255, 255)),
-        (.4f, ColorHelper.FromArgb(10, 255, 255, 255)),
-        (.62f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (1f, ColorHelper.FromArgb(0, 0, 0, 0))
-    ];
-
-    // Deterministic pseudo-noise represented as many tiny gradient bands. It
-    // is static, generated from code, and deliberately kept below perceptual
-    // threshold so text and controls remain crisp.
-    internal static IReadOnlyList<(float Offset, Color Color)> GlassTextureStops { get; } =
-    [
-        (0f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.07f, ColorHelper.FromArgb(5, 255, 255, 255)),
-        (.13f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.21f, ColorHelper.FromArgb(4, 255, 255, 255)),
-        (.29f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.37f, ColorHelper.FromArgb(5, 255, 255, 255)),
-        (.44f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.53f, ColorHelper.FromArgb(4, 0, 0, 0)),
-        (.61f, ColorHelper.FromArgb(0, 0, 0, 0)),
-        (.69f, ColorHelper.FromArgb(5, 255, 255, 255)),
-        (.77f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.86f, ColorHelper.FromArgb(4, 0, 0, 0)),
-        (.94f, ColorHelper.FromArgb(0, 0, 0, 0)),
-        (1f, ColorHelper.FromArgb(0, 0, 0, 0))
-    ];
-
     internal static IReadOnlyList<(float Offset, Color Color)> OrganizerGlassOuterEdgeStops { get; } =
     [
         (0f, ColorHelper.FromArgb(112, 255, 255, 255)),
@@ -188,30 +143,6 @@ internal static class ThemePalette
         (0f, ColorHelper.FromArgb(64, 255, 255, 255)),
         (.45f, ColorHelper.FromArgb(8, 255, 255, 255)),
         (1f, ColorHelper.FromArgb(32, 0, 0, 0))
-    ];
-
-    internal static IReadOnlyList<(float Offset, Color Color)> GlassEdgeHighlightStops { get; } =
-    [
-        (0f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.18f, ColorHelper.FromArgb(28, 255, 255, 255)),
-        (.38f, ColorHelper.FromArgb(42, 255, 255, 255)),
-        (.56f, ColorHelper.FromArgb(12, 255, 255, 255)),
-        (.82f, ColorHelper.FromArgb(4, 255, 255, 255)),
-        (1f, ColorHelper.FromArgb(0, 255, 255, 255))
-    ];
-
-    internal static IReadOnlyList<(float Offset, Color Color)> GlassEdgeTextureStops { get; } =
-    [
-        (0f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.08f, ColorHelper.FromArgb(6, 255, 255, 255)),
-        (.16f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.27f, ColorHelper.FromArgb(5, 255, 255, 255)),
-        (.39f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.52f, ColorHelper.FromArgb(4, 255, 255, 255)),
-        (.65f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (.78f, ColorHelper.FromArgb(5, 255, 255, 255)),
-        (.91f, ColorHelper.FromArgb(0, 255, 255, 255)),
-        (1f, ColorHelper.FromArgb(0, 255, 255, 255))
     ];
 
     internal static Color LayerColor(ThemeValues theme, byte lightAlpha, byte darkAlpha)

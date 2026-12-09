@@ -18,20 +18,32 @@ internal sealed record DesktopGridPlacement(
 
 internal sealed class DesktopGridService
 {
-    private readonly record struct GridSlot(int Column, int Row, NativeMethods.POINT Center, NativeMethods.RECT Cell, NativeMethods.RECT Bounds);
+    private readonly record struct GridSlot(NativeMethods.POINT Center, NativeMethods.RECT Bounds);
+    private readonly object _cacheGate = new();
     private readonly Dictionary<string, (long Timestamp, DesktopGridSnapshot Snapshot)> _snapshotCache = new(StringComparer.OrdinalIgnoreCase);
+
+    internal void InvalidateCache()
+    {
+        lock (_cacheGate) _snapshotCache.Clear();
+    }
+
+    internal Task<DesktopGridSnapshot> ReadSnapshotAsync(DisplayInfo display) =>
+        Task.Run(() => ReadSnapshot(display));
 
     internal DesktopGridSnapshot ReadSnapshot(DisplayInfo display)
     {
-        if (_snapshotCache.TryGetValue(display.Device, out var cached) &&
-            Stopwatch.GetElapsedTime(cached.Timestamp).TotalMilliseconds < 750 &&
-            cached.Snapshot.Display.Work.Left == display.Work.Left &&
-            cached.Snapshot.Display.Work.Top == display.Work.Top &&
-            cached.Snapshot.Display.Work.Right == display.Work.Right &&
-            cached.Snapshot.Display.Work.Bottom == display.Work.Bottom &&
-            Math.Abs(cached.Snapshot.Display.Scale - display.Scale) < .001)
+        lock (_cacheGate)
         {
-            return cached.Snapshot;
+            if (_snapshotCache.TryGetValue(display.Device, out var cached) &&
+                Stopwatch.GetElapsedTime(cached.Timestamp).TotalMilliseconds < 3000 &&
+                cached.Snapshot.Display.Work.Left == display.Work.Left &&
+                cached.Snapshot.Display.Work.Top == display.Work.Top &&
+                cached.Snapshot.Display.Work.Right == display.Work.Right &&
+                cached.Snapshot.Display.Work.Bottom == display.Work.Bottom &&
+                Math.Abs(cached.Snapshot.Display.Scale - display.Scale) < .001)
+            {
+                return cached.Snapshot;
+            }
         }
 
         uint dpi = (uint)Math.Max(96, Math.Round(display.Scale * 96));
@@ -69,7 +81,7 @@ internal sealed class DesktopGridService
             cellHeight,
             centers.Where(point => Contains(display.Monitor, point)).ToArray(),
             positionsAvailable);
-        _snapshotCache[display.Device] = (Stopwatch.GetTimestamp(), snapshot);
+        lock (_cacheGate) _snapshotCache[display.Device] = (Stopwatch.GetTimestamp(), snapshot);
         return snapshot;
     }
 
@@ -130,23 +142,35 @@ internal sealed class DesktopGridService
             OrganizerLimits.MaximumPositionedCompactScale);
         double scale = Math.Min(requestedScale, CalculatePositionedCompactScale(snapshot));
         (int width, int height, int tileSize) = CalculatePositionedWindowSize(snapshot, scale);
-        List<GridSlot> slots = CreateSlots(snapshot, width, height, tileSize, desiredCenter);
-
-        IEnumerable<GridSlot> available = slots.Where(slot =>
-            !snapshot.DesktopIconCenters.Any(center => IsSameCell(snapshot, slot.Center, center)) &&
-            !occupiedOrganizerBounds.Any(bounds => OccupiesSlot(snapshot, slot, bounds, tileSize)));
-        if (desiredCenter is NativeMethods.POINT center)
+        GridSlot? selected = null;
+        long bestDistance = long.MaxValue;
+        foreach (GridSlot slot in EnumerateSlots(snapshot, width, height, tileSize, desiredCenter))
         {
-            available = available
-                .OrderBy(slot => DistanceSquared(slot.Center, center))
-                .ThenBy(slot => slot.Cell.Top)
-                .ThenBy(slot => slot.Cell.Left);
+            long distance = desiredCenter.HasValue ? DistanceSquared(slot.Center, desiredCenter.Value) : 0;
+            // A farther slot cannot beat a free one. Equal distances favor top, then left.
+            if (selected is { } best && (distance > bestDistance ||
+                distance == bestDistance && !IsAboveOrLeftOf(slot.Center, best.Center))) continue;
+            if (IsOccupied(snapshot, occupiedOrganizerBounds, slot, tileSize)) continue;
+
+            selected = slot;
+            bestDistance = distance;
+            if (!desiredCenter.HasValue) break;
         }
 
-        GridSlot? selected = available.Cast<GridSlot?>().FirstOrDefault();
-        return selected is GridSlot slot
-            ? new DesktopGridPlacement(slot.Bounds, scale, snapshot.ExplorerPositionsAvailable)
+        return selected is { } placement
+            ? new DesktopGridPlacement(placement.Bounds, scale, snapshot.ExplorerPositionsAvailable)
             : null;
+    }
+
+    private static bool IsOccupied(DesktopGridSnapshot snapshot, IReadOnlyList<NativeMethods.RECT> occupied,
+        GridSlot slot, int tileSize)
+    {
+        IReadOnlyList<NativeMethods.POINT> icons = snapshot.DesktopIconCenters;
+        for (int index = 0; index < icons.Count; index++)
+            if (IsSameCell(snapshot, slot.Center, icons[index])) return true;
+        for (int index = 0; index < occupied.Count; index++)
+            if (OccupiesSlot(snapshot, slot, occupied[index], tileSize)) return true;
+        return false;
     }
 
     internal static bool IsAligned(
@@ -157,14 +181,14 @@ internal sealed class DesktopGridService
     {
         double scale = Math.Min(compactScale, CalculatePositionedCompactScale(snapshot));
         (int width, int height, int tileSize) = CalculatePositionedWindowSize(snapshot, scale);
-        return CreateSlots(snapshot, width, height, tileSize, desiredCenter: null).Any(slot =>
+        return EnumerateSlots(snapshot, width, height, tileSize, desiredCenter: null).Any(slot =>
             Math.Abs(slot.Bounds.Left - bounds.Left) <= tolerancePx &&
             Math.Abs(slot.Bounds.Top - bounds.Top) <= tolerancePx &&
             Math.Abs(slot.Bounds.Width - bounds.Width) <= tolerancePx &&
             Math.Abs(slot.Bounds.Height - bounds.Height) <= tolerancePx);
     }
 
-    private static List<GridSlot> CreateSlots(
+    private static IEnumerable<GridSlot> EnumerateSlots(
         DesktopGridSnapshot snapshot,
         int width,
         int height,
@@ -172,28 +196,19 @@ internal sealed class DesktopGridService
         NativeMethods.POINT? desiredCenter)
     {
         NativeMethods.RECT work = snapshot.Display.Work;
-        NativeMethods.POINT lattice = desiredCenter is NativeMethods.POINT desired
-            ? snapshot.DesktopIconCenters.OrderBy(center => DistanceSquared(center, desired)).FirstOrDefault()
-            : snapshot.DesktopIconCenters.OrderBy(center => center.Y).ThenBy(center => center.X).FirstOrDefault();
-        if (snapshot.DesktopIconCenters.Count == 0)
+        NativeMethods.POINT lattice = FindLatticeOrigin(snapshot, desiredCenter, new NativeMethods.POINT
         {
-            lattice = new NativeMethods.POINT
-            {
-                X = work.Left + width / 2,
-                Y = work.Top + tileSize / 2
-            };
-        }
+            X = work.Left + width / 2,
+            Y = work.Top + tileSize / 2
+        });
         while (lattice.X - snapshot.CellWidthPx >= work.Left) lattice.X -= snapshot.CellWidthPx;
         while (lattice.X < work.Left) lattice.X += snapshot.CellWidthPx;
         while (lattice.Y - snapshot.CellHeightPx >= work.Top) lattice.Y -= snapshot.CellHeightPx;
         while (lattice.Y < work.Top) lattice.Y += snapshot.CellHeightPx;
 
-        var result = new List<GridSlot>();
-        int column = 0;
-        for (int centerX = lattice.X; centerX < work.Right; centerX += snapshot.CellWidthPx, column++)
+        for (int centerX = lattice.X; centerX < work.Right; centerX += snapshot.CellWidthPx)
         {
-            int row = 0;
-            for (int centerY = lattice.Y; centerY < work.Bottom; centerY += snapshot.CellHeightPx, row++)
+            for (int centerY = lattice.Y; centerY < work.Bottom; centerY += snapshot.CellHeightPx)
             {
                 int left = centerX - width / 2;
                 int top = centerY - tileSize / 2;
@@ -205,18 +220,30 @@ internal sealed class DesktopGridService
                     Bottom = top + height
                 };
                 if (bounds.Left < work.Left || bounds.Top < work.Top || bounds.Right > work.Right || bounds.Bottom > work.Bottom) continue;
-                var cell = new NativeMethods.RECT
-                {
-                    Left = centerX - snapshot.CellWidthPx / 2,
-                    Top = centerY - snapshot.CellHeightPx / 2,
-                    Right = centerX - snapshot.CellWidthPx / 2 + snapshot.CellWidthPx,
-                    Bottom = centerY - snapshot.CellHeightPx / 2 + snapshot.CellHeightPx
-                };
-                result.Add(new GridSlot(column, row, new NativeMethods.POINT { X = centerX, Y = centerY }, cell, bounds));
+                yield return new GridSlot(new NativeMethods.POINT { X = centerX, Y = centerY }, bounds);
             }
         }
-        return result;
     }
+
+    private static NativeMethods.POINT FindLatticeOrigin(DesktopGridSnapshot snapshot,
+        NativeMethods.POINT? desiredCenter, NativeMethods.POINT fallback)
+    {
+        IReadOnlyList<NativeMethods.POINT> icons = snapshot.DesktopIconCenters;
+        if (icons.Count == 0) return fallback;
+
+        NativeMethods.POINT best = icons[0];
+        for (int index = 1; index < icons.Count; index++)
+        {
+            NativeMethods.POINT candidate = icons[index];
+            if (desiredCenter is { } desired
+                ? DistanceSquared(candidate, desired) < DistanceSquared(best, desired)
+                : IsAboveOrLeftOf(candidate, best)) best = candidate;
+        }
+        return best;
+    }
+
+    private static bool IsAboveOrLeftOf(NativeMethods.POINT candidate, NativeMethods.POINT reference) =>
+        candidate.Y < reference.Y || candidate.Y == reference.Y && candidate.X < reference.X;
 
     private static bool IsSameCell(DesktopGridSnapshot snapshot, NativeMethods.POINT first, NativeMethods.POINT second) =>
         Math.Abs(first.X - second.X) < snapshot.CellWidthPx / 2d &&
@@ -253,7 +280,8 @@ internal sealed class DesktopGridService
 
     private static IntPtr FindDesktopListView()
     {
-        IntPtr desktopView = DesktopLayerService.FindDesktopIconView();
+        IntPtr desktopView = DesktopLayerService.GetCachedDesktopIconView();
+        if (desktopView == IntPtr.Zero) desktopView = DesktopLayerService.FindDesktopIconView();
         return desktopView == IntPtr.Zero
             ? IntPtr.Zero
             : NativeMethods.FindWindowEx(desktopView, IntPtr.Zero, "SysListView32", "FolderView");

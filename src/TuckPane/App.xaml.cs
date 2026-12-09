@@ -53,13 +53,21 @@ public static class Program
         registered.Activated += (_, activationArgs) => Activations.Enqueue(activationArgs);
 
         WinRT.ComWrappersSupport.InitializeComWrappers();
-        Application.Start(_ =>
+        App? app = null;
+        try
         {
-            var context = new Microsoft.UI.Dispatching.DispatcherQueueSynchronizationContext(
-                Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread());
-            SynchronizationContext.SetSynchronizationContext(context);
-            new App();
-        });
+            Application.Start(_ =>
+            {
+                var context = new Microsoft.UI.Dispatching.DispatcherQueueSynchronizationContext(
+                    Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread());
+                SynchronizationContext.SetSynchronizationContext(context);
+                app = new App();
+            });
+        }
+        finally
+        {
+            app?.ShutdownResources();
+        }
         AppLogger.Lifecycle("message-loop-ended", "source=Application.Start");
         try { AppLogger.FlushAsync().Wait(TimeSpan.FromMilliseconds(300)); } catch { }
         return Environment.ExitCode;
@@ -95,6 +103,18 @@ public partial class App : Application
     private readonly Microsoft.UI.Dispatching.DispatcherQueue _dispatcher =
         Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
     private AppHost? _host;
+    private bool _resourcesReleased;
+
+    internal void ShutdownResources()
+    {
+        if (_resourcesReleased) return;
+        _resourcesReleased = true;
+        try { _host?.Dispose(); }
+        catch (Exception ex) { AppLogger.Error("AppHost release failed.", ex); }
+        _host = null;
+        try { _singleInstance.Dispose(); }
+        catch (Exception ex) { AppLogger.Error("SingleInstanceGuard release failed.", ex); }
+    }
 
     public App()
     {
@@ -115,6 +135,7 @@ public partial class App : Application
         {
             if (!_singleInstance.SignalPrimary()) SingleInstanceGuard.ShowLegacyInstanceMessage();
             AppLogger.Lifecycle("exit-request", "source=OnLaunched reason=legacy-instance");
+            ShutdownResources();
             Exit();
             return;
         }
@@ -135,6 +156,7 @@ public partial class App : Application
             AppLogger.Error("TuckPane 初始化失败。", ex);
             AppLogger.Lifecycle("exit-request", $"source=OnLaunched reason=initialization-failed type={ex.GetType().FullName} hresult=0x{ex.HResult:X8}");
             StartupFailure.Show(ex);
+            ShutdownResources();
             Exit();
         }
     }

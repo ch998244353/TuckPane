@@ -11,7 +11,7 @@ internal static partial class WindowAlignmentMath
         var options = new List<ScaleCandidate>();
         foreach (bool vertical in new[] { true, false })
         {
-            foreach (Candidate candidate in BuildCandidates(raw.Bounds, work, targets, vertical))
+            foreach (Candidate candidate in EnumerateCandidates(raw.Bounds, work, targets, vertical))
             {
                 if (!IsDraggedEdge(edges, vertical, candidate.Key.MovingAnchor)) continue;
                 bool locked = candidate.Key == (vertical ? previous.X : previous.Y);

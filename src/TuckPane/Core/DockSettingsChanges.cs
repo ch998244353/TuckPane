@@ -15,6 +15,7 @@ internal sealed class DockSettingsChanges
         internal double SavedSpacing = definition.DockSpacingFactor;
         internal long Revision;
         internal long SavedRevision;
+        internal bool RetryOnFailure;
     }
 
     private readonly Dictionary<Guid, Entry> _entries = [];
@@ -22,7 +23,9 @@ internal sealed class DockSettingsChanges
     internal bool Apply(OrganizerDefinition definition, DockOrientation direction, double size) =>
         Apply(definition, direction, size, definition.DockSpacingFactor);
 
-    internal bool Apply(OrganizerDefinition definition, DockOrientation direction, double size, double spacingFactor)
+    internal bool HasPendingRetryableChanges => _entries.Values.Any(entry => entry.RetryOnFailure && entry.Revision > entry.SavedRevision);
+
+    internal bool Apply(OrganizerDefinition definition, DockOrientation direction, double size, double spacingFactor, bool retryOnFailure = false)
     {
         if (definition.PlacementMode != OrganizerPlacementMode.Dock) return false;
         direction = Enum.IsDefined(direction) ? direction : DockOrientation.Horizontal;
@@ -35,6 +38,7 @@ internal sealed class DockSettingsChanges
         definition.DockOrientation = direction;
         definition.DockIconSizeDip = size;
         definition.DockSpacingFactor = spacingFactor;
+        entry.RetryOnFailure = retryOnFailure;
         entry.Revision++;
         return true;
     }
@@ -62,7 +66,7 @@ internal sealed class DockSettingsChanges
         foreach (DockSettingsSave failed in saves)
         {
             if (!_entries.TryGetValue(failed.Id, out Entry? entry) ||
-                entry.Revision != failed.Revision || failed.Revision <= entry.SavedRevision) continue;
+                entry.Revision != failed.Revision || failed.Revision <= entry.SavedRevision || entry.RetryOnFailure) continue;
             entry.Definition.DockOrientation = entry.SavedDirection;
             entry.Definition.DockIconSizeDip = entry.SavedSize;
             entry.Definition.DockSpacingFactor = entry.SavedSpacing;

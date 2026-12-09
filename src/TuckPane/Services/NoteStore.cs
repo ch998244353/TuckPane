@@ -27,26 +27,37 @@ public sealed class NoteStore
         Exception? loadError = null;
         foreach (string candidate in new[] { path, path + ".bak" })
         {
-            if (!File.Exists(candidate)) continue;
-            try
+            try { return await ReadLegacyDocumentAsync(candidate); }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
             {
-                await using FileStream stream = File.OpenRead(candidate);
-                NoteDocument document = await JsonSerializer.DeserializeAsync<NoteDocument>(stream, JsonOptions) ?? new NoteDocument();
-                document.Html ??= string.Empty;
-                if (document.Html.Length > MaximumHtmlLength)
-                    throw new InvalidDataException("The note document exceeds the supported size.");
-                document.Version = 1;
-                return document;
+                // A missing copy can fall through to the other copy.
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is InvalidDataException or JsonException)
             {
                 loadError = ex;
                 AppLogger.Error($"无法读取便签文件：{candidate}", ex);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                AppLogger.Error($"暂时无法访问便签文件：{candidate}", ex);
+                throw new InvalidDataException("The legacy note file is temporarily unavailable.", ex);
             }
         }
         if (loadError is not null)
             throw new InvalidDataException("The note document and its backup could not be read.", loadError);
         return new NoteDocument();
+    }
+
+    private static async Task<NoteDocument> ReadLegacyDocumentAsync(string path)
+    {
+        await using FileStream stream = File.OpenRead(path);
+        NoteDocument? document = await JsonSerializer.DeserializeAsync<NoteDocument>(stream, JsonOptions);
+        if (document?.Html is null)
+            throw new InvalidDataException("The legacy note body is missing.");
+        if (document.Html.Length > MaximumHtmlLength)
+            throw new InvalidDataException("The note document exceeds the supported size.");
+        document.Version = 1;
+        return document;
     }
 
     public async Task SaveAsync(Guid noteId, NoteDocument document)
@@ -56,12 +67,13 @@ public sealed class NoteStore
         if (document.Html.Length > MaximumHtmlLength)
             throw new InvalidDataException("The note document exceeds the supported size.");
         document.Version = 1;
+        string path = GetPath(noteId);
+        string temporary = path + ".tmp";
+        string pendingBackup = path + ".bak.tmp";
         await _gate.WaitAsync();
         try
         {
             Directory.CreateDirectory(_root);
-            string path = GetPath(noteId);
-            string temporary = path + ".tmp";
             await using (var stream = new FileStream(temporary, new FileStreamOptions
             {
                 Mode = FileMode.Create,
@@ -73,12 +85,45 @@ public sealed class NoteStore
                 await JsonSerializer.SerializeAsync(stream, document, JsonOptions);
                 await stream.FlushAsync();
             }
-            if (File.Exists(path)) File.Copy(path, path + ".bak", overwrite: true);
+            bool rotateBackup = false;
+            if (File.Exists(path))
+            {
+                File.Copy(path, pendingBackup, overwrite: true);
+                try
+                {
+                    _ = await ReadLegacyDocumentAsync(pendingBackup);
+                    rotateBackup = true;
+                }
+                catch (Exception ex) when (ex is InvalidDataException or JsonException)
+                {
+                    AppLogger.Error("Skipped an invalid legacy note backup.", ex);
+                }
+            }
+            // Keep the current backup until the new primary is committed.
             File.Move(temporary, path, overwrite: true);
+            if (rotateBackup)
+            {
+                try { File.Move(pendingBackup, path + ".bak", overwrite: true); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    AppLogger.Error("Could not rotate the legacy note backup.", ex);
+                }
+            }
         }
         finally
         {
+            DeleteLegacyTemporary(temporary);
+            DeleteLegacyTemporary(pendingBackup);
             _gate.Release();
+        }
+    }
+
+    private static void DeleteLegacyTemporary(string path)
+    {
+        try { File.Delete(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AppLogger.Error("Could not remove a temporary legacy note file.", ex);
         }
     }
 
@@ -90,7 +135,7 @@ public sealed class NoteStore
         await _gate.WaitAsync();
         try
         {
-            foreach (string suffix in new[] { string.Empty, ".bak", ".tmp" })
+            foreach (string suffix in new[] { string.Empty, ".bak", ".tmp", ".bak.tmp" })
             {
                 string path = GetPath(noteId) + suffix;
                 if (File.Exists(path)) File.Delete(path);
@@ -229,7 +274,7 @@ public sealed class NoteStore
             throw new InvalidDataException("The portable note exceeds 64 MiB.");
         try
         {
-            PortableNoteDocument document = await JsonSerializer.DeserializeAsync<PortableNoteDocument>(stream, PortableJsonOptions)
+            PortableNoteDocument document = await JsonSerializer.DeserializeAsync<PortableNoteDocument>(stream, PortableJsonOptions).ConfigureAwait(false)
                 ?? throw new InvalidDataException("The portable note is empty.");
             ValidatePortableDocument(document);
             return document;
@@ -248,10 +293,10 @@ public sealed class NoteStore
         string directory = Path.GetDirectoryName(fullPath) ?? throw new InvalidOperationException("The portable note has no parent directory.");
         if (!File.Exists(fullPath)) throw new FileNotFoundException("The portable note was moved or deleted.", fullPath);
         string temporary = Path.Combine(directory, $"{PortableDocumentCatalogChanges.TemporaryPrefix}{Guid.NewGuid():N}.tmp");
-        await _gate.WaitAsync();
+        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await WritePortableTemporaryAsync(temporary, document);
+            await WritePortableTemporaryAsync(temporary, document).ConfigureAwait(false);
             File.Replace(temporary, fullPath, destinationBackupFileName: null);
         }
         finally
@@ -275,7 +320,7 @@ public sealed class NoteStore
             throw new InvalidDataException("The portable todo exceeds 64 MiB.");
         try
         {
-            PortableTodoDocument document = await JsonSerializer.DeserializeAsync<PortableTodoDocument>(stream, PortableJsonOptions)
+            PortableTodoDocument document = await JsonSerializer.DeserializeAsync<PortableTodoDocument>(stream, PortableJsonOptions).ConfigureAwait(false)
                 ?? throw new InvalidDataException("The portable todo is empty.");
             ValidateTodoDocument(document);
             return document;
@@ -294,10 +339,10 @@ public sealed class NoteStore
         string directory = Path.GetDirectoryName(fullPath) ?? throw new InvalidOperationException("The portable todo has no parent directory.");
         if (!File.Exists(fullPath)) throw new FileNotFoundException("The portable todo was moved or deleted.", fullPath);
         string temporary = Path.Combine(directory, $"{PortableDocumentCatalogChanges.TemporaryPrefix}{Guid.NewGuid():N}.tmp");
-        await _gate.WaitAsync();
+        await _gate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await WritePortableTemporaryAsync(temporary, document);
+            await WritePortableTemporaryAsync(temporary, document).ConfigureAwait(false);
             File.Replace(temporary, fullPath, destinationBackupFileName: null);
         }
         finally
@@ -307,10 +352,47 @@ public sealed class NoteStore
         }
     }
 
-    internal async Task<IReadOnlyList<string>> ApplyThemeToTopLevelPortableFilesAsync(
+    internal void SavePortableSync(string path, PortableNoteDocument document, int lockTimeoutMs = 1500)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ValidatePortableDocument(document);
+        SavePortableDocumentSync(path, document, lockTimeoutMs);
+    }
+
+    internal void SaveTodoSync(string path, PortableTodoDocument document, int lockTimeoutMs = 1500)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        ValidateTodoDocument(document);
+        SavePortableDocumentSync(path, document, lockTimeoutMs);
+    }
+
+    private void SavePortableDocumentSync<TDocument>(string path, TDocument document, int lockTimeoutMs)
+    {
+        string fullPath = Path.GetFullPath(path);
+        string directory = Path.GetDirectoryName(fullPath) ?? throw new InvalidOperationException("The portable document has no parent directory.");
+        if (!File.Exists(fullPath)) throw new FileNotFoundException("The portable document was moved or deleted.", fullPath);
+        string temporary = Path.Combine(directory, $"{PortableDocumentCatalogChanges.TemporaryPrefix}{Guid.NewGuid():N}.tmp");
+        bool acquired = _gate.Wait(lockTimeoutMs);
+        try
+        {
+            byte[] payload = JsonSerializer.SerializeToUtf8Bytes(document, PortableJsonOptions);
+            if (payload.Length > MaximumPortableFileLength)
+                throw new InvalidDataException("The portable document exceeds 64 MiB.");
+            File.WriteAllBytes(temporary, payload);
+            File.Replace(temporary, fullPath, destinationBackupFileName: null);
+        }
+        finally
+        {
+            try { if (File.Exists(temporary)) File.Delete(temporary); }
+            catch { /* Best-effort cleanup on shutdown path. */ }
+            if (acquired) _gate.Release();
+        }
+    }
+
+    internal Task<IReadOnlyList<string>> ApplyThemeToTopLevelPortableFilesAsync(
         string directory,
         NoteTheme theme,
-        IReadOnlySet<string>? excludedPaths = null)
+        IReadOnlySet<string>? excludedPaths = null) => Task.Run<IReadOnlyList<string>>(async () =>
     {
         string root = Path.GetFullPath(directory);
         if (!Directory.Exists(root)) return [];
@@ -329,9 +411,10 @@ public sealed class NoteStore
             if (excludedPaths?.Contains(fullPath) == true) continue;
             try
             {
-                PortableNoteDocument portable = await LoadPortableAsync(fullPath);
+                PortableNoteDocument portable = await LoadPortableAsync(fullPath).ConfigureAwait(false);
+                if (portable.Theme == theme) continue;
                 portable.Theme = theme;
-                await SavePortableAsync(fullPath, portable);
+                await SavePortableAsync(fullPath, portable).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -340,12 +423,12 @@ public sealed class NoteStore
             }
         }
         return failed;
-    }
+    });
 
-    internal async Task<IReadOnlyList<string>> ApplyThemeToTopLevelTodoFilesAsync(
+    internal Task<IReadOnlyList<string>> ApplyThemeToTopLevelTodoFilesAsync(
         string directory,
         NoteTheme theme,
-        IReadOnlySet<string>? excludedPaths = null)
+        IReadOnlySet<string>? excludedPaths = null) => Task.Run<IReadOnlyList<string>>(async () =>
     {
         string root = Path.GetFullPath(directory);
         if (!Directory.Exists(root)) return [];
@@ -364,9 +447,10 @@ public sealed class NoteStore
             if (excludedPaths?.Contains(fullPath) == true) continue;
             try
             {
-                PortableTodoDocument portable = await LoadTodoAsync(fullPath);
+                PortableTodoDocument portable = await LoadTodoAsync(fullPath).ConfigureAwait(false);
+                if (portable.Theme == theme) continue;
                 portable.Theme = theme;
-                await SaveTodoAsync(fullPath, portable);
+                await SaveTodoAsync(fullPath, portable).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -375,7 +459,7 @@ public sealed class NoteStore
             }
         }
         return failed;
-    }
+    });
 
     internal static string CreatePortableFileName(string? noteName) =>
         CreatePortableFileName(noteName, "便签", ".tucknote");
@@ -409,8 +493,8 @@ public sealed class NoteStore
             Share = FileShare.None,
             Options = FileOptions.Asynchronous | FileOptions.WriteThrough
         });
-        await JsonSerializer.SerializeAsync(stream, document, PortableJsonOptions);
-        await stream.FlushAsync();
+        await JsonSerializer.SerializeAsync(stream, document, PortableJsonOptions).ConfigureAwait(false);
+        await stream.FlushAsync().ConfigureAwait(false);
         if (stream.Length > MaximumPortableFileLength)
             throw new InvalidDataException("The portable note exceeds 64 MiB.");
     }

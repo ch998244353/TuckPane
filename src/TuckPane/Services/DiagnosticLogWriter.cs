@@ -59,38 +59,112 @@ internal sealed class DiagnosticLogWriter : IAsyncDisposable
 
     private async Task WriteLoopAsync()
     {
-        await foreach (Entry entry in _queue.Reader.ReadAllAsync())
+        if (_beforeWrite is not null)
         {
-            if (entry.Barrier is not null) { entry.Barrier.TrySetResult(); continue; }
-            try
+            await foreach (Entry entry in _queue.Reader.ReadAllAsync().ConfigureAwait(false))
             {
-                _beforeWrite?.Invoke();
-                DiagnosticRecord record = entry.Record! with { Dropped = Dropped, WriteFailures = WriteFailures };
-                byte[] bytes = Encoding.UTF8.GetBytes(record.ToJson() + "\n");
-                if (bytes.Length > _maximumBytes) { Interlocked.Increment(ref _dropped); continue; }
-                lock (_files)
+                if (entry.Barrier is not null) { entry.Barrier.TrySetResult(); continue; }
+                WriteSingleRecord(entry.Record!);
+            }
+            return;
+        }
+
+        while (await _queue.Reader.WaitToReadAsync().ConfigureAwait(false))
+        {
+            lock (_files)
+            {
+                FileStream? output = null;
+                long currentLength = 0;
+                bool directoryEnsured = false;
+                try
                 {
-                    Directory.CreateDirectory(_directory);
-                    string path = FilePath(0);
-                    if (File.Exists(path) && new FileInfo(path).Length + bytes.Length > _maximumBytes)
+                    while (_queue.Reader.TryRead(out Entry? entry))
                     {
-                        for (int index = _fileCount - 1; index >= 1; index--)
+                        if (entry.Barrier is not null)
                         {
-                            string previous = FilePath(index - 1);
-                            if (File.Exists(previous)) File.Move(previous, FilePath(index), overwrite: true);
+                            output?.Flush();
+                            entry.Barrier.TrySetResult();
+                            continue;
                         }
-                        File.Delete(path);
+                        try
+                        {
+                            DiagnosticRecord record = entry.Record! with { Dropped = Dropped, WriteFailures = WriteFailures };
+                            byte[] bytes = Encoding.UTF8.GetBytes(record.ToJson() + "\n");
+                            if (bytes.Length > _maximumBytes) { Interlocked.Increment(ref _dropped); continue; }
+                            string path = FilePath(0);
+                            if (!directoryEnsured)
+                            {
+                                Directory.CreateDirectory(_directory);
+                                directoryEnsured = true;
+                            }
+                            if (output is null)
+                            {
+                                currentLength = File.Exists(path) ? new FileInfo(path).Length : 0;
+                            }
+                            if (currentLength > 0 && currentLength + bytes.Length > _maximumBytes)
+                            {
+                                output?.Dispose();
+                                output = null;
+                                RotateFiles(path);
+                                currentLength = 0;
+                            }
+                            output ??= new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+                            output.Write(bytes);
+                            currentLength += bytes.Length;
+                        }
+                        catch
+                        {
+                            output?.Dispose();
+                            output = null;
+                            directoryEnsured = false;
+                            Interlocked.Increment(ref _dropped);
+                            Interlocked.Increment(ref _writeFailures);
+                        }
                     }
-                    using var output = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
-                    output.Write(bytes);
+                }
+                finally
+                {
+                    output?.Dispose();
                 }
             }
-            catch
+        }
+    }
+
+    private void WriteSingleRecord(DiagnosticRecord rawRecord)
+    {
+        try
+        {
+            _beforeWrite?.Invoke();
+            DiagnosticRecord record = rawRecord with { Dropped = Dropped, WriteFailures = WriteFailures };
+            byte[] bytes = Encoding.UTF8.GetBytes(record.ToJson() + "\n");
+            if (bytes.Length > _maximumBytes) { Interlocked.Increment(ref _dropped); return; }
+            lock (_files)
             {
-                Interlocked.Increment(ref _dropped);
-                Interlocked.Increment(ref _writeFailures);
+                Directory.CreateDirectory(_directory);
+                string path = FilePath(0);
+                if (File.Exists(path) && new FileInfo(path).Length + bytes.Length > _maximumBytes)
+                {
+                    RotateFiles(path);
+                }
+                using var output = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+                output.Write(bytes);
             }
         }
+        catch
+        {
+            Interlocked.Increment(ref _dropped);
+            Interlocked.Increment(ref _writeFailures);
+        }
+    }
+
+    private void RotateFiles(string activePath)
+    {
+        for (int index = _fileCount - 1; index >= 1; index--)
+        {
+            string previous = FilePath(index - 1);
+            if (File.Exists(previous)) File.Move(previous, FilePath(index), overwrite: true);
+        }
+        if (File.Exists(activePath)) File.Delete(activePath);
     }
 
     private string FilePath(int index) => Path.Combine(_directory, $"runtime.{index}.jsonl");

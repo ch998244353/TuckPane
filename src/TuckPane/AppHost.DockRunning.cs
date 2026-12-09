@@ -19,7 +19,7 @@ public sealed partial class AppHost
         if (_dockStateDisposed) return;
         string[] paths = _windows.Values.Where(window => window.WantsDockRunningState)
             .SelectMany(window => window.ItemSnapshot)
-            .Where(item => item.Kind is WidgetItemKind.File or WidgetItemKind.Folder or WidgetItemKind.Shortcut)
+            .Where(DockRunningState.TracksExternalState)
             .Select(item => item.FullPath).Distinct(StringComparer.OrdinalIgnoreCase)
             .Order(StringComparer.OrdinalIgnoreCase).ToArray();
         if (invalidate || !_dockRunningPaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase))
@@ -75,6 +75,10 @@ public sealed partial class AppHost
                 // A stuck shell must not spawn another worker every second.
                 try { await sampling; } catch { }
             }
+        }
+        catch (Exception ex) when (_dockStateDisposed && ex is OperationCanceledException or ObjectDisposedException)
+        {
+            // Expected cancellation when shutting down while a background sample is queued.
         }
         catch (Exception ex)
         {

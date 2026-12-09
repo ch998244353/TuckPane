@@ -11,6 +11,9 @@ internal readonly record struct GlassFinishPlan(
     float GrainOpacity,
     Vector2 LightOrigin);
 
+internal readonly record struct GlassRimFinish(
+    float Opacity, bool HasDepth, Vector2 LightOrigin, Color LeadingColor, Color ShoulderColor);
+
 internal static class GlassMaterialOptics
 {
     internal static GlassFinishPlan Resolve(ThemeValues theme, bool useEffects)
@@ -22,7 +25,7 @@ internal static class GlassMaterialOptics
         float color = material.Kind switch
         {
             // Pearl concentrates its strongest colour on the rim.
-            GlassMaterialKind.Mist => .8f * (float)material.ColorIntensity,
+            GlassMaterialKind.Mist => .63f * (float)material.ColorIntensity,
             GlassMaterialKind.Pearl => .32f * (float)material.ColorIntensity,
             _ => 0
         };
@@ -30,6 +33,31 @@ internal static class GlassMaterialOptics
         if (material.Kind == GlassMaterialKind.Classic)
             reflection *= ThemePalette.HighlightOpacity(theme);
         return new(true, color, reflection, (float)material.Grain * .52f, LightOrigin(material.LightDirection));
+    }
+
+    internal static GlassRimFinish ResolveRim(ThemeValues theme, bool useEffects)
+    {
+        bool glass = useEffects && !theme.SolidColorMode && !theme.FullyTransparent;
+        if (!glass)
+            return new(ThemePalette.EdgeOpacity(theme), false, Vector2.Zero, default, default);
+
+        var material = theme.Material;
+        (int leading, int shoulder) = material.Kind switch
+        {
+            GlassMaterialKind.Frosted => (148, 96),
+            GlassMaterialKind.Mist => (149, 65),
+            GlassMaterialKind.Pearl => (217, 96),
+            _ => (174, 57)
+        };
+        bool pearl = material.Kind == GlassMaterialKind.Pearl;
+        Color light = pearl
+            ? PearlStop(material.ColorAArgb, material.ColorIntensity, (byte)leading)
+            : Color.FromArgb((byte)leading, 249, 253, 255);
+        Color fade = pearl
+            ? PearlStop(material.ColorBArgb, material.ColorIntensity, (byte)shoulder)
+            : Color.FromArgb((byte)shoulder, 249, 253, 255);
+        return new(ThemePalette.EdgeOpacity(theme) * (float)material.Reflection, true,
+            LightOrigin(material.LightDirection), light, fade);
     }
 
     internal static Vector2 LightOrigin(GlassLightDirection direction) => direction switch

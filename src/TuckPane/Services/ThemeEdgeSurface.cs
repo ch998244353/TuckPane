@@ -9,7 +9,7 @@ using Windows.UI;
 namespace TuckPane.Services;
 
 /// <summary>
-/// Dedicated neutral glass edge layer. The overlay host is separate from the
+/// Dedicated glass edge layer. The overlay host is separate from the
 /// backdrop host so later XAML content cannot cover the edge visual.
 /// </summary>
 internal sealed class ThemeEdgeSurface : IDisposable
@@ -19,19 +19,12 @@ internal sealed class ThemeEdgeSurface : IDisposable
     private readonly ShapeVisual _visual;
     private readonly CompositionRoundedRectangleGeometry _outerGeometry;
     private readonly CompositionRoundedRectangleGeometry _innerGeometry;
-    private readonly CompositionRoundedRectangleGeometry _highlightGeometry;
-    private readonly CompositionRoundedRectangleGeometry _textureGeometry;
     private readonly CompositionSpriteShape _outerShape;
     private readonly CompositionSpriteShape _innerShape;
-    private readonly CompositionSpriteShape _highlightShape;
-    private readonly CompositionSpriteShape _textureShape;
     private readonly CompositionLinearGradientBrush _outerBrush;
     private readonly CompositionLinearGradientBrush _innerBrush;
-    private readonly CompositionLinearGradientBrush _highlightBrush;
-    private readonly CompositionLinearGradientBrush _textureBrush;
-    private CompositionLinearGradientBrush? _pearlBrush;
-    private GlassMaterialSettings? _lastMaterial;
-    private float _lastOpacity = -1;
+    private GlassRimFinish? _lastFinish;
+    private RoundedSurfaceGeometry? _lastGeometry;
     private XamlRoot? _xamlRoot;
     private double _cornerRadius;
     private bool _disposed;
@@ -47,38 +40,20 @@ internal sealed class ThemeEdgeSurface : IDisposable
 
         _outerGeometry = compositor.CreateRoundedRectangleGeometry();
         _innerGeometry = compositor.CreateRoundedRectangleGeometry();
-        _highlightGeometry = compositor.CreateRoundedRectangleGeometry();
-        _textureGeometry = compositor.CreateRoundedRectangleGeometry();
         _outerShape = compositor.CreateSpriteShape(_outerGeometry);
         _innerShape = compositor.CreateSpriteShape(_innerGeometry);
-        _highlightShape = compositor.CreateSpriteShape(_highlightGeometry);
-        _textureShape = compositor.CreateSpriteShape(_textureGeometry);
-
-        _outerBrush = CreateBrush(ThemePalette.OrganizerGlassOuterEdgeStops, new(0, 0), new(1, 1));
-        _innerBrush = CreateBrush(ThemePalette.OrganizerGlassInnerEdgeStops, new(1, 0), new(0, 1));
-        _highlightBrush = CreateBrush(ThemePalette.GlassEdgeHighlightStops, new(0, 0), new(1, 0));
-        _textureBrush = CreateBrush(ThemePalette.GlassEdgeTextureStops, new(0, 0), new(1, 0));
+        _outerBrush = compositor.CreateLinearGradientBrush();
+        _innerBrush = compositor.CreateLinearGradientBrush();
 
         _outerShape.StrokeBrush = _outerBrush;
         _innerShape.StrokeBrush = _innerBrush;
-        _highlightShape.StrokeBrush = _highlightBrush;
-        _textureShape.StrokeBrush = _textureBrush;
         _outerShape.StrokeThickness = ThemePalette.OrganizerGlassOuterEdgeThicknessDip;
         _innerShape.StrokeThickness = ThemePalette.OrganizerGlassInnerEdgeThicknessDip;
-        _highlightShape.StrokeThickness = ThemePalette.GlassEdgeHighlightThicknessDip;
-        _textureShape.StrokeThickness = ThemePalette.GlassEdgeTextureThicknessDip;
         _outerShape.StrokeLineJoin = CompositionStrokeLineJoin.Round;
         _innerShape.StrokeLineJoin = CompositionStrokeLineJoin.Round;
-        _highlightShape.StrokeLineJoin = CompositionStrokeLineJoin.Round;
-        _textureShape.StrokeLineJoin = CompositionStrokeLineJoin.Round;
         _visual.Shapes.Add(_outerShape);
         _visual.Shapes.Add(_innerShape);
-        // Keep the wider highlight and fine texture above the base rings so
-        // their middle gradient stops remain visible rather than being
-        // covered by the later base shapes.
-        _visual.Shapes.Add(_textureShape);
-        _visual.Shapes.Add(_highlightShape);
-        _visual.Opacity = ThemePalette.GlassEdgeMinimumOpacity;
+        _visual.Opacity = 0;
 
         ElementCompositionPreview.SetElementChildVisual(host, _visual);
         _geometryHost.Loaded += Host_Loaded;
@@ -90,47 +65,48 @@ internal sealed class ThemeEdgeSurface : IDisposable
     internal void SetTheme(ThemeValues theme, bool useEffects)
     {
         if (_disposed) return;
-        bool decorate = useEffects && !theme.SolidColorMode && !theme.FullyTransparent;
-        var material = decorate ? theme.Material : GlassMaterialSettings.Classic;
-        float opacity = ThemePalette.EdgeOpacity(theme) * (float)material.Reflection;
-        if (_lastMaterial == material && opacity == _lastOpacity) return;
-        Vector2 source = GlassMaterialOptics.LightOrigin(material.LightDirection);
-        Vector2 opposite = Vector2.One - source;
-        _outerBrush.StartPoint = source;
-        _outerBrush.EndPoint = opposite;
-        _innerBrush.StartPoint = new Vector2(opposite.X, source.Y);
-        _innerBrush.EndPoint = new Vector2(source.X, opposite.Y);
-        _textureBrush.StartPoint = _highlightBrush.StartPoint = source;
-        _textureBrush.EndPoint = _highlightBrush.EndPoint = new Vector2(opposite.X, source.Y);
-
-        // Retain the neutral legacy rim in solid and reduced-effects modes.
-        // In glass mode, reflection controls all specular light on the rim.
-        _visual.Opacity = opacity;
-        if (decorate && material.Kind == GlassMaterialKind.Pearl && material.Reflection > 0)
+        var finish = GlassMaterialOptics.ResolveRim(theme, useEffects);
+        if (_lastFinish == finish) return;
+        if (_lastFinish is not { } previous || previous.LightOrigin != finish.LightOrigin ||
+            previous.HasDepth != finish.HasDepth)
         {
-            _pearlBrush ??= CreateBrush(PearlStops, source, opposite);
-            _pearlBrush.StartPoint = source;
-            _pearlBrush.EndPoint = opposite;
-            _pearlBrush.ColorStops[1].Color = GlassMaterialOptics.PearlStop(material.ColorAArgb, material.ColorIntensity, 230);
-            _pearlBrush.ColorStops[2].Color = GlassMaterialOptics.PearlStop(material.ColorBArgb, material.ColorIntensity, 162);
-            _pearlBrush.ColorStops[3].Color = GlassMaterialOptics.PearlStop(material.ColorBArgb, material.ColorIntensity, 28);
-            _pearlBrush.ColorStops[4].Color = GlassMaterialOptics.PearlStop(material.ColorBArgb, material.ColorIntensity, 0);
-            _highlightShape.StrokeBrush = _pearlBrush;
+            Vector2 source = finish.LightOrigin;
+            Vector2 opposite = Vector2.One - source;
+            _outerBrush.StartPoint = source;
+            _outerBrush.EndPoint = opposite;
+            _innerBrush.StartPoint = finish.HasDepth ? source : new Vector2(opposite.X, source.Y);
+            _innerBrush.EndPoint = finish.HasDepth ? opposite : new Vector2(source.X, opposite.Y);
         }
-        else
+        if (_lastFinish?.HasDepth != finish.HasDepth)
         {
-            _highlightShape.StrokeBrush = _highlightBrush;
+            SetStops(_outerBrush, finish.HasDepth ? OuterDepthStops : ThemePalette.OrganizerGlassOuterEdgeStops);
+            SetStops(_innerBrush, finish.HasDepth ? InnerDepthStops : ThemePalette.OrganizerGlassInnerEdgeStops);
         }
-        _lastMaterial = material;
-        _lastOpacity = opacity;
+        if (finish.HasDepth)
+        {
+            if (_lastFinish?.LeadingColor != finish.LeadingColor)
+                _outerBrush.ColorStops[1].Color = finish.LeadingColor;
+            if (_lastFinish?.ShoulderColor != finish.ShoulderColor)
+                _outerBrush.ColorStops[2].Color = finish.ShoulderColor;
+        }
+        _visual.Opacity = finish.Opacity;
+        _lastFinish = finish;
     }
 
-    // The thick highlight disappears before the far corner, leaving only
-    // the narrow outer stroke. This visually tapers both illuminated sides.
-    private static readonly (float, Color)[] PearlStops =
+    private static Color Light(byte alpha) => Color.FromArgb(alpha, 249, 253, 255);
+    private static Color Shade(byte alpha) => Color.FromArgb(alpha, 13, 22, 29);
+
+    // The exposed bevel picks up the incident light, then turns into a darker
+    // edge. The inset bevel catches a weaker reflection on the opposite side.
+    private static readonly (float, Color)[] OuterDepthStops =
     [
-        (0f, Color.FromArgb(255, 255, 255, 255)),
-        (.065f, default), (.16f, default), (.35f, default), (.50f, default)
+        (0, Light(233)), (.12f, default), (.35f, default), (.57f, Light(12)),
+        (.67f, Shade(0)), (.85f, Shade(43)), (1, Shade(93))
+    ];
+    private static readonly (float, Color)[] InnerDepthStops =
+    [
+        (0, Shade(66)), (.25f, Shade(31)), (.51f, Shade(0)), (.62f, Light(0)),
+        (.86f, Light(50)), (1, Light(89))
     ];
 
     internal void SetEnabled(bool enabled)
@@ -160,18 +136,18 @@ internal sealed class ThemeEdgeSurface : IDisposable
 
     private void ApplyGeometry(RoundedSurfaceGeometry surface)
     {
-        if (_disposed) return;
+        if (_disposed || _lastGeometry == surface) return;
         if (surface.Width <= 0 || surface.Height <= 0)
         {
             _visual.Size = Vector2.Zero;
+            _lastGeometry = surface;
             return;
         }
         _visual.Size = new Vector2(surface.Width, surface.Height);
         ConfigureGeometry(_outerGeometry, surface.InsetStroke(ThemePalette.OrganizerGlassOuterEdgeThicknessDip));
         ConfigureGeometry(_innerGeometry, surface.InsetStroke(
             ThemePalette.OrganizerGlassInnerEdgeThicknessDip, ThemePalette.OrganizerGlassInnerEdgeInsetDip));
-        ConfigureGeometry(_highlightGeometry, surface.InsetStroke(ThemePalette.GlassEdgeHighlightThicknessDip));
-        ConfigureGeometry(_textureGeometry, surface.InsetStroke(ThemePalette.GlassEdgeTextureThicknessDip));
+        _lastGeometry = surface;
     }
 
     public void Dispose()
@@ -182,33 +158,20 @@ internal sealed class ThemeEdgeSurface : IDisposable
         _geometryHost.SizeChanged -= Host_SizeChanged;
         AttachXamlRoot(null);
         ElementCompositionPreview.SetElementChildVisual(_host, null);
-        _pearlBrush?.Dispose();
         _outerBrush.Dispose();
         _innerBrush.Dispose();
-        _highlightBrush.Dispose();
-        _textureBrush.Dispose();
         _outerShape.Dispose();
         _innerShape.Dispose();
-        _highlightShape.Dispose();
-        _textureShape.Dispose();
         _outerGeometry.Dispose();
         _innerGeometry.Dispose();
-        _highlightGeometry.Dispose();
-        _textureGeometry.Dispose();
         _visual.Dispose();
     }
 
-    private CompositionLinearGradientBrush CreateBrush(
-        IReadOnlyList<(float Offset, Color Color)> stops,
-        Vector2 start,
-        Vector2 end)
+    private void SetStops(CompositionLinearGradientBrush brush, IReadOnlyList<(float Offset, Color Color)> stops)
     {
-        CompositionLinearGradientBrush brush = _visual.Compositor.CreateLinearGradientBrush();
-        brush.StartPoint = start;
-        brush.EndPoint = end;
+        brush.ColorStops.Clear();
         foreach ((float offset, Color color) in stops)
             brush.ColorStops.Add(_visual.Compositor.CreateColorGradientStop(offset, color));
-        return brush;
     }
 
     private void Host_Loaded(object sender, RoutedEventArgs e)

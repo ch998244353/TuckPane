@@ -148,10 +148,11 @@ public sealed partial class MainWindow
         var proxy = new Border
         {
             Child = content, Width = item.BaseBounds.Width, Height = item.BaseBounds.Height,
-            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Background = _transparentItemBrush,
             DataContext = host.DataContext, Tag = host.Tag, Clip = item.Clip,
-            Opacity = 0, IsHitTestVisible = false
+            Visibility = Visibility.Collapsed, IsHitTestVisible = false
         };
+        Mirror(proxy, UIElement.OpacityProperty, host, nameof(UIElement.Opacity));
         // Prepare and measure once before replacing the original. Subsequent hover
         // enter/leave frames keep this same tree, including the resting frame.
         proxy.SizeChanged += (_, _) =>
@@ -200,7 +201,13 @@ public sealed partial class MainWindow
     private void RemoveHoverProxy(HoverItemVisual item)
     {
         HideHoverProxy(item);
-        if (item.Proxy is not null) _hoverPresentationLayer?.Children.Remove(item.Proxy);
+        if (item.Proxy is { } proxy)
+        {
+            proxy.ClearValue(UIElement.OpacityProperty);
+            proxy.Clip = null;
+            proxy.Child = null;
+            _hoverPresentationLayer?.Children.Remove(proxy);
+        }
         item.Proxy = null;
         item.ProxyIcon = null;
     }
@@ -209,7 +216,7 @@ public sealed partial class MainWindow
     {
         if (item.Proxy is { } proxy)
         {
-            proxy.Opacity = 0;
+            proxy.Visibility = Visibility.Collapsed;
             proxy.IsHitTestVisible = false;
         }
         item.Presented = false;
@@ -320,28 +327,32 @@ public sealed partial class MainWindow
         var frame = WindowRegionPixels(surface, Vector2.Zero);
         int diameter = (int)Math.Round(2 * body.Radius * scale) + 2;
         string key = $"{frame.Left},{frame.Top},{frame.Right},{frame.Bottom},{diameter}";
-        var bounceRects = new List<NativeMethods.RECT>();
-        if (HorizontalHover)
+        bool hasActiveBounce = false;
+        if (HorizontalHover && _dockOverflowPixels > 0)
         {
-            Point origin = ItemsScrollView.TransformToVisual(WindowRoot).TransformPoint(new Point());
             foreach (HoverItemVisual item in _hoverItems.Values)
             {
-                if (!item.Bounce.IsActive) continue;
-                HoverRect icon = GetRenderedDockIcon(item, includeBounce: true);
-                var pixels = WindowRegionPixels(icon, new Vector2((float)origin.X, (float)origin.Y));
-                bounceRects.Add(pixels);
-                key += $"/{pixels.Left},{pixels.Top},{pixels.Right},{pixels.Bottom}";
+                if (item.Bounce.IsActive)
+                {
+                    hasActiveBounce = true;
+                    break;
+                }
             }
+            if (hasActiveBounce) key += "|bounce";
         }
         if (key == _dockRegionKey) return;
         IntPtr region = DockNative.CreateRoundRectRgn(frame.Left, frame.Top, frame.Right, frame.Bottom, diameter, diameter);
         if (region == IntPtr.Zero) return;
-        foreach (var icon in bounceRects)
+        if (hasActiveBounce)
         {
-            IntPtr iconRegion = DockNative.CreateRectRgn(icon.Left, icon.Top, icon.Right, icon.Bottom);
-            if (iconRegion == IntPtr.Zero) continue;
-            DockNative.CombineRgn(region, region, iconRegion, 2);
-            DockNative.DeleteObject(iconRegion);
+            // Cover the full overflow strip once for the duration of the bounce so we avoid
+            // per-frame SetWindowRgn + WM_ERASEBKGND + DwmSetWindowAttribute storms.
+            IntPtr overflowRegion = DockNative.CreateRectRgn(frame.Left, Math.Max(0, offsetY), frame.Right, frame.Top + 2);
+            if (overflowRegion != IntPtr.Zero)
+            {
+                DockNative.CombineRgn(region, region, overflowRegion, 2);
+                DockNative.DeleteObject(overflowRegion);
+            }
         }
         // A visible region change must redraw the newly exposed client pixels.
         // TransparentWindowBackdrop handles that erase; skipping it leaves stale

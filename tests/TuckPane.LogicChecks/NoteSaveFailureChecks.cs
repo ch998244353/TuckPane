@@ -21,6 +21,9 @@ internal static class NoteSaveFailureChecks
             foreach (string failure in new[] { "conflict", "persist", "rollback" })
                 await CheckFailureAsync(Path.Combine(root, failure), failure);
             Console.WriteLine("PASS note-save-failure: conflict and persistence rollback preserve binding, content and save access. No GUI.");
+            await CheckTodoRenameWaitsAndRollsBackAsync(Path.Combine(root, "todo-rename"));
+            await CheckLegacyBackupRecoveryAsync(Path.Combine(root, "legacy-recovery"));
+            Console.WriteLine("PASS legacy-note-recovery: migration preserves recoverable content and failed writes leave readable backups.");
         }
         finally
         {
@@ -31,6 +34,125 @@ internal static class NoteSaveFailureChecks
                 "Refusing cleanup outside the isolated fixture directory.");
             Directory.Delete(fullRoot, recursive: true);
         }
+    }
+
+    private static async Task CheckLegacyBackupRecoveryAsync(string root)
+    {
+        string legacy = Directory.CreateDirectory(Path.Combine(root, "notes")).FullName;
+        string items = Directory.CreateDirectory(Path.Combine(root, "organizer")).FullName;
+        var store = new NoteStore(legacy);
+        const string backupHtml = "Recovered note before migration";
+        const string backupJson = """{"Version":1,"Html":"Recovered note before migration"}""";
+        var note = new NoteDefinition { Name = "Legacy backup", FontSize = 19, ShowRuledLines = true };
+        string primary = Path.Combine(legacy, $"{note.Id:N}.json");
+        await File.WriteAllTextAsync(primary, "null").WaitAsync(Timeout);
+        await File.WriteAllTextAsync(primary + ".bak", backupJson).WaitAsync(Timeout);
+        var organizer = new OrganizerDefinition
+        {
+            StorageAbsolutePath = items,
+            Notes = [note],
+            ItemOrder = [OrganizerNoteRules.ItemKey(note.Id)]
+        };
+        IReadOnlyDictionary<Guid, string> converted = await TuckPane.AppHost
+            .MigrateLegacyOrganizerNotesAsync(organizer, store, () => Task.CompletedTask).WaitAsync(Timeout);
+        Require(converted.TryGetValue(note.Id, out string? portablePath), "A valid legacy backup should migrate.");
+        PortableNoteDocument portable = await store.LoadPortableAsync(portablePath!).WaitAsync(Timeout);
+        Require(portable.Html == backupHtml && portable.FontSize == 19 && portable.ShowRuledLines,
+            "Migration dropped the legacy backup body or note preferences.");
+        Require(organizer.Notes.Count == 0 && organizer.ItemOrder.SequenceEqual([Path.GetFileName(portablePath)]),
+            "The organizer should point to the recovered portable note after migration.");
+
+        Guid lockedId = Guid.NewGuid();
+        string lockedPath = Path.Combine(legacy, $"{lockedId:N}.json");
+        await File.WriteAllTextAsync(lockedPath, "{").WaitAsync(Timeout);
+        await File.WriteAllTextAsync(lockedPath + ".bak", backupJson).WaitAsync(Timeout);
+        var latest = new NoteDocument { Html = "Save after unlock" };
+        bool replaceFailed = false;
+        using (var lease = File.Open(lockedPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            try { await store.SaveAsync(lockedId, latest).WaitAsync(Timeout); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { replaceFailed = true; }
+        }
+        Require(replaceFailed && (await store.LoadAsync(lockedId).WaitAsync(Timeout)).Html == backupHtml,
+            "A failed primary replacement destroyed the valid backup.");
+        Require(!Directory.EnumerateFiles(legacy, "*.tmp").Any(), "The failed legacy save left temporary files.");
+        await store.SaveAsync(lockedId, latest).WaitAsync(Timeout);
+        Require((await store.LoadAsync(lockedId).WaitAsync(Timeout)).Html == latest.Html &&
+                await File.ReadAllTextAsync(lockedPath + ".bak").WaitAsync(Timeout) == backupJson,
+            "Retry should save the latest body and retain the valid recovery backup.");
+    }
+
+    private static async Task CheckTodoRenameWaitsAndRollsBackAsync(string root)
+    {
+        Directory.CreateDirectory(root);
+        var store = new NoteStore(root);
+        var draft = new PortableTodoDocument { FontSize = 14 };
+        string source = await store.CreateTodoAsync(root, "Task file", draft);
+        string target = Path.Combine(root, "Renamed task file.tucktodo");
+        string bound = source;
+        using var windowSaveGate = new SemaphoreSlim(1, 1);
+        var saveStarted = Signal();
+        var finishSave = Signal();
+        async Task WriteAsync(double fontSize)
+        {
+            await windowSaveGate.WaitAsync();
+            try
+            {
+                string writePath = bound;
+                draft.FontSize = fontSize;
+                saveStarted.TrySetResult();
+                await finishSave.Task;
+                await store.SaveTodoAsync(writePath, draft);
+            }
+            finally { windowSaveGate.Release(); }
+        }
+
+        Task activeSave = WriteAsync(19);
+        Task? rename = null;
+        var persistenceFailure = new IOException("Injected organizer-state write failure");
+        var rekeys = new List<(string From, string To)>();
+        try
+        {
+            await saveStarted.Task.WaitAsync(Timeout);
+            rename = NoteRenameTransaction.RenameAsync(source, target, () => windowSaveGate.WaitAsync(),
+                () => windowSaveGate.Release(), (oldPath, newPath) => rekeys.Add((oldPath, newPath)),
+                newPath => bound = newPath, () => Task.FromException(persistenceFailure));
+            Require(!rename.IsCompleted && File.Exists(source) && !File.Exists(target),
+                "Todo rename must wait before moving a file with an active save.");
+            finishSave.SetResult();
+            await activeSave.WaitAsync(Timeout);
+            try
+            {
+                await rename.WaitAsync(Timeout);
+                throw new InvalidOperationException("Todo rename unexpectedly ignored the persistence failure.");
+            }
+            catch (IOException error) when (ReferenceEquals(error, persistenceFailure)) { }
+            Require(bound == source && rekeys.SequenceEqual(new[] { (source, target), (target, source) }) &&
+                File.Exists(source) && !File.Exists(target) && (await store.LoadTodoAsync(source)).FontSize == 19,
+                "Rollback must restore the Todo name and preserve the completed draft write.");
+            await WriteAsync(21).WaitAsync(Timeout);
+            Require((await store.LoadTodoAsync(source)).FontSize == 21,
+                "A later autosave must use the original path after rollback.");
+        }
+        finally
+        {
+            finishSave.TrySetResult();
+            await activeSave.WaitAsync(Timeout);
+            if (rename is not null)
+            {
+                try { await rename.WaitAsync(Timeout); }
+                catch (IOException error) when (ReferenceEquals(error, persistenceFailure)) { }
+            }
+        }
+
+        string host = File.ReadAllText(Path.Combine("src", "TuckPane", "AppHost.cs"));
+        int start = host.IndexOf("Task<string> RenameExternalTodoAsync", StringComparison.Ordinal);
+        int end = host.IndexOf("void RebindPortableWindowAfterMove", StringComparison.Ordinal);
+        Require(start >= 0 && end > start &&
+            host[start..end].Contains("window?.BeginDirectoryRenameAsync()", StringComparison.Ordinal) &&
+            host[start..end].Contains("window?.EndDirectoryRename()", StringComparison.Ordinal),
+            "The real Todo rename entry point must hold its editor save gate around the move.");
+        Console.WriteLine("PASS todo rename: waits for an active document write, rolls back name and indexing, and preserves subsequent autosave.");
     }
 
     private static async Task CheckRenameAsync(string root)

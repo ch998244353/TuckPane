@@ -1,4 +1,5 @@
 using TuckPane.Models;
+using TuckPane.Services;
 using Windows.ApplicationModel.DataTransfer;
 
 namespace TuckPane.Core;
@@ -16,6 +17,22 @@ internal static class IncomingDropOperation
             return DataPackageOperation.Move;
         // Never ask the source to delete an executable for which only a shortcut was created.
         return allowed.HasFlag(DataPackageOperation.Copy) ? DataPackageOperation.Copy : DataPackageOperation.None;
+    }
+
+    internal static string? DescribePartialCancellation(bool move, IReadOnlyList<TransferOutcome> outcomes)
+    {
+        if (!outcomes.Any(outcome => outcome.Status == TransferStatus.Cancelled)) return null;
+        TransferStatus completedStatus = move ? TransferStatus.Moved : TransferStatus.Copied;
+        int completed = outcomes.Count(outcome => outcome.Status == completedStatus);
+        bool shortcutsCreated = outcomes.Any(outcome => outcome.Status == TransferStatus.ShortcutCreated);
+        if (completed == 0 && !shortcutsCreated) return null;
+
+        var messages = new List<string>(3);
+        if (completed > 0)
+            messages.Add(AppStrings.Format(move ? "MovedItemsFormat" : "CopiedItemsFormat", AppStrings.FormatItemCount(completed)));
+        if (shortcutsCreated) messages.Add(AppStrings.Get("ShortcutCreated"));
+        messages.Add(AppStrings.Get(move ? "MoveCancelled" : "CopyCancelled"));
+        return string.Join(' ', messages);
     }
 
     internal static async Task RunAsync(Action complete, Func<IDisposable> holdIncoming,

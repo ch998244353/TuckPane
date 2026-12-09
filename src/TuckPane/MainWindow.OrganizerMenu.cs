@@ -16,6 +16,8 @@ public sealed partial class MainWindow
     {
         var settings = _host.State.GlobalSettings;
         string[] visible = OrganizerMenuVisibility.VisibleActions(settings, _definition.PlacementMode);
+        if (_definition.PlacementMode == OrganizerPlacementMode.Station && _items.Count == 0)
+            visible = visible.Where(action => action != "ContextKeyboardNavigation").ToArray();
         foreach (MenuFlyout menu in new[] { CompactTileContextMenu, ExpandedViewContextMenu })
         {
             // Side stations can be narrower than the menu; let the popup use the screen.
@@ -143,13 +145,20 @@ public sealed partial class MainWindow
     private void ApplyOrganizerNameVisibility()
     {
         CompactNameText.Visibility = _definition.HideName ? Visibility.Collapsed : Visibility.Visible;
-        ExpandedNameText.Visibility = _organizerTitleEdit.IsEditing ? Visibility.Collapsed : _definition.HideName || !OrganizerKinds.IsRegular(_definition.PlacementMode)
-            ? Visibility.Collapsed : Visibility.Visible;
+        CompactNamePlate.Visibility = CompactNameText.Visibility;
+        SetExpandedNameVisibility(_organizerTitleEdit.IsEditing || _definition.HideName || !OrganizerKinds.IsRegular(_definition.PlacementMode)
+            ? Visibility.Collapsed : Visibility.Visible);
         // Row heights and bounds are deliberately unchanged when names are hidden.
         ToolTipService.SetToolTip(CompactTile, _storage.Exists
             ? _definition.HideName ? null : _definition.Name
             : AppStrings.Get("MissingStorage"));
         UpdateHideNameMenuItems();
+    }
+
+    private void SetExpandedNameVisibility(Visibility visibility)
+    {
+        ExpandedNameText.Visibility = visibility;
+        ExpandedNamePlate.Visibility = visibility;
     }
 
     private async void HideNameMenuItem_Click(object sender, RoutedEventArgs e) =>

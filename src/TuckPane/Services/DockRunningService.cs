@@ -5,13 +5,38 @@ using TuckPane.Core;
 
 namespace TuckPane.Services;
 
-// Shell COM objects and file identities are owned by one lazily started background STA.
+// Shell COM objects and file/process identities are owned by one lazily started background STA.
 internal sealed class DockRunningService : IDisposable
 {
-    private readonly Dictionary<string, (long Stamp, long Length, DockItemIdentity Identity)> _identities = new(StringComparer.OrdinalIgnoreCase);
+    private const long IdentityRefreshIntervalMs = 5000;
+
+    private readonly record struct CachedItemIdentity(
+        long Stamp,
+        long Length,
+        long CheckedAtMs,
+        DockItemIdentity Identity);
+
+    private readonly record struct CachedProcessIdentity(
+        long CreationTime,
+        string? Path,
+        string? AppId,
+        bool AccessDenied);
+
+    private readonly Dictionary<string, CachedItemIdentity> _identities = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<uint, CachedProcessIdentity> _processCache = [];
+    private readonly HashSet<uint> _seenPids = [];
+    private readonly List<uint> _stalePids = [];
+    private readonly HashSet<string> _activePathSet = new(StringComparer.OrdinalIgnoreCase);
+    private readonly List<string> _staleIdentityKeys = [];
+    private readonly List<DockOpenWindow> _windowBuffer = [];
+    private readonly HashSet<string> _folderBuffer = new(StringComparer.OrdinalIgnoreCase);
     private readonly BlockingCollection<(string[] Paths, TaskCompletionSource<Dictionary<string, bool>> Completion)> _requests = new(1);
     private readonly object _sync = new();
     private readonly Func<string[], Dictionary<string, bool>> _sample;
+    private StringBuilder? _processPathBuffer;
+    private StringBuilder? _appIdBuffer;
+    private IShellWindows? _shellWindows;
+    private object? _shortcutShell;
     private Thread? _worker;
     private bool _disposed;
 
@@ -54,6 +79,8 @@ internal sealed class DockRunningService : IDisposable
         }
         finally
         {
+            Release(ref _shellWindows);
+            Release(ref _shortcutShell);
             lock (_sync) _requests.Dispose();
         }
     }
@@ -73,67 +100,154 @@ internal sealed class DockRunningService : IDisposable
     private Dictionary<string, bool> Sample(string[] paths)
     {
         long epoch = Interlocked.Read(ref _requestedEpoch);
-        if (_cacheEpoch != epoch) { _identities.Clear(); _cacheEpoch = epoch; }
-        var windows = CaptureWindows();
-        object? shell = null;
-        var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (_cacheEpoch != epoch)
+        {
+            _identities.Clear();
+            _cacheEpoch = epoch;
+        }
+
+        long nowMs = Environment.TickCount64;
+        var identities = new DockItemIdentity[paths.Length];
+        Func<object?> getShortcutShell = GetShortcutShell;
+        bool needsWindows = false, needsFolders = false;
+        for (int index = 0; index < paths.Length; index++)
+        {
+            DockItemIdentity identity = ResolveCached(paths[index], nowMs, getShortcutShell);
+            identities[index] = identity;
+            needsWindows |= identity.Kind is DockIdentityKind.Executable or DockIdentityKind.AppId;
+            needsFolders |= identity.Kind is DockIdentityKind.Folder;
+        }
+
+        IReadOnlyList<DockOpenWindow> windows = needsWindows
+            ? CaptureWindows(_processPathBuffer ??= new StringBuilder(32768), _appIdBuffer ??= new StringBuilder(512))
+            : Array.Empty<DockOpenWindow>();
+
+        _folderBuffer.Clear();
+        if (needsFolders)
+        {
+            CaptureFolders(_folderBuffer);
+        }
+
+        var result = new Dictionary<string, bool>(paths.Length, StringComparer.OrdinalIgnoreCase);
+        for (int index = 0; index < paths.Length; index++)
+        {
+            result[paths[index]] = DockRunningState.IsOpen(identities[index], windows, _folderBuffer);
+        }
+
+        PruneStaleIdentities(paths);
+        return result;
+    }
+
+    private void PruneStaleIdentities(string[] paths)
+    {
+        if (_identities.Count <= paths.Length) return;
+        _activePathSet.Clear();
+        for (int i = 0; i < paths.Length; i++) _activePathSet.Add(paths[i]);
+        _staleIdentityKeys.Clear();
+        foreach (string key in _identities.Keys)
+        {
+            if (!_activePathSet.Contains(key)) _staleIdentityKeys.Add(key);
+        }
+        for (int i = 0; i < _staleIdentityKeys.Count; i++)
+        {
+            _identities.Remove(_staleIdentityKeys[i]);
+        }
+    }
+
+    private object? GetShortcutShell()
+    {
+        if (_shortcutShell is not null) return _shortcutShell;
         try
         {
             Type? type = Type.GetTypeFromProgID("Shell.Application");
-            if (type is not null) shell = Activator.CreateInstance(type);
-            if (shell is not null) CaptureFolders(shell, folders);
-            var result = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            foreach (string path in paths)
-            {
-                DockItemIdentity identity = ResolveCached(path, shell);
-                result[path] = DockRunningState.IsOpen(identity, windows, folders);
-            }
-            foreach (string removed in _identities.Keys.Except(paths, StringComparer.OrdinalIgnoreCase).ToArray())
-                _identities.Remove(removed);
-            return result;
+            if (type is not null) _shortcutShell = Activator.CreateInstance(type);
         }
-        finally { Release(shell); }
+        catch
+        {
+            Release(ref _shortcutShell);
+        }
+        return _shortcutShell;
     }
 
-    private DockItemIdentity ResolveCached(string path, object? shell)
+    private DockItemIdentity ResolveCached(string path, long nowMs, Func<object?> getShell)
     {
         try
         {
-            if (Directory.Exists(path)) return new(DockIdentityKind.Folder, Path.GetFullPath(path));
+            if (_identities.TryGetValue(path, out CachedItemIdentity cached) &&
+                nowMs - cached.CheckedAtMs < IdentityRefreshIntervalMs)
+            {
+                return cached.Identity;
+            }
+
+            if (Directory.Exists(path))
+            {
+                var folderIdentity = new DockItemIdentity(DockIdentityKind.Folder, Path.GetFullPath(path));
+                _identities[path] = new CachedItemIdentity(0, -1, nowMs, folderIdentity);
+                return folderIdentity;
+            }
+            if (!CanResolveFile(path))
+            {
+                _identities[path] = new CachedItemIdentity(0, -2, nowMs, default);
+                return default;
+            }
             var file = new FileInfo(path);
-            if (!file.Exists) return default;
+            if (!file.Exists)
+            {
+                _identities.Remove(path);
+                return default;
+            }
             long stamp = file.LastWriteTimeUtc.Ticks, length = file.Length;
-            if (_identities.TryGetValue(path, out var old) && old.Stamp == stamp && old.Length == length) return old.Identity;
-            var identity = Resolve(path, shell, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+            if (cached.Identity.Kind != DockIdentityKind.Unknown && cached.Stamp == stamp && cached.Length == length)
+            {
+                _identities[path] = cached with { CheckedAtMs = nowMs };
+                return cached.Identity;
+            }
+            DockItemIdentity identity = Resolve(path, getShell, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
             // Retry unresolved shell identities on later samples (a COM failure is not permanent).
-            if (identity.Kind != DockIdentityKind.Unknown) _identities[path] = (stamp, length, identity);
-            else _identities.Remove(path);
+            if (identity.Kind != DockIdentityKind.Unknown)
+                _identities[path] = new CachedItemIdentity(stamp, length, nowMs, identity);
+            else
+                _identities.Remove(path);
             return identity;
         }
         catch { return default; }
     }
 
-    private static DockItemIdentity Resolve(string path, object? shell, HashSet<string> visited)
+    private static bool CanResolveFile(string path)
+    {
+        ReadOnlySpan<char> extension = Path.GetExtension(path.AsSpan());
+        return DockRunningState.IsExecutableExtension(extension) ||
+            extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static DockItemIdentity Resolve(string path, Func<object?> getShell, HashSet<string> visited)
     {
         if (visited.Count >= 8 || !visited.Add(path)) return default;
         if (Directory.Exists(path)) return new(DockIdentityKind.Folder, Path.GetFullPath(path));
         string extension = Path.GetExtension(path);
-        if (extension.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+        if (DockRunningState.IsExecutableExtension(extension))
             return new(DockIdentityKind.Executable, Path.GetFullPath(path));
         if (!extension.Equals(".lnk", StringComparison.OrdinalIgnoreCase)) return default;
-        string? appId = ReadShortcutAppId(path, shell);
         if (ShellLinkTarget.TryRead(path, out string target, out string arguments))
         {
             target = Environment.ExpandEnvironmentVariables(target.Trim().Trim('"'));
             if (!Path.IsPathRooted(target)) target = Path.GetFullPath(target, Path.GetDirectoryName(path)!);
-            if (string.Equals(Path.GetFileName(target), "explorer.exe", StringComparison.OrdinalIgnoreCase) &&
-                !string.IsNullOrWhiteSpace(appId) && string.Equals(arguments.Trim().Trim('"'),
-                    @"shell:AppsFolder\" + appId, StringComparison.OrdinalIgnoreCase))
-                return new(DockIdentityKind.AppId, appId);
-            if (!DockRunningState.CanMatchExecutableShortcut(arguments)) return default;
-            DockItemIdentity resolved = Resolve(target, shell, visited);
+            if (!DockRunningState.CanMatchExecutableShortcut(arguments))
+            {
+                const string appsFolder = @"shell:AppsFolder\";
+                string normalizedArguments = arguments.Trim().Trim('"');
+                if (!string.Equals(Path.GetFileName(target), "explorer.exe", StringComparison.OrdinalIgnoreCase) ||
+                    !normalizedArguments.StartsWith(appsFolder, StringComparison.OrdinalIgnoreCase)) return default;
+                string? explicitAppId = ReadShortcutAppId(path, getShell());
+                return !string.IsNullOrWhiteSpace(explicitAppId) &&
+                    string.Equals(normalizedArguments, appsFolder + explicitAppId, StringComparison.OrdinalIgnoreCase)
+                        ? new(DockIdentityKind.AppId, explicitAppId)
+                        : default;
+            }
+            DockItemIdentity resolved = Resolve(target, getShell, visited);
             if (resolved.Kind != DockIdentityKind.Unknown) return resolved;
         }
+        string? appId = ReadShortcutAppId(path, getShell());
         return !string.IsNullOrWhiteSpace(appId) ? new(DockIdentityKind.AppId, appId) : default;
     }
 
@@ -149,92 +263,225 @@ internal sealed class DockRunningService : IDisposable
             return item is null ? null : ((dynamic)item).ExtendedProperty("System.AppUserModel.ID") as string;
         }
         catch { return null; }
-        finally { Release(item); Release(folder); }
+        finally { ReleaseObject(item); ReleaseObject(folder); }
     }
 
-    private static List<DockOpenWindow> CaptureWindows()
+    private List<DockOpenWindow> CaptureWindows(StringBuilder pathBuffer, StringBuilder appIdBuffer)
     {
-        var result = new List<DockOpenWindow>();
-        var processes = new Dictionary<uint, (string? Path, string? Id)>();
-        var path = new StringBuilder(32768);
+        _windowBuffer.Clear();
+        _seenPids.Clear();
+
         (string? Path, string? Id) Identity(IntPtr hwnd)
         {
             NativeMethods.GetWindowThreadProcessId(hwnd, out uint pid);
-            if (processes.TryGetValue(pid, out var cached)) return cached;
+            if (pid == 0) return default;
+            bool firstSightThisSweep = _seenPids.Add(pid);
+            if (_processCache.TryGetValue(pid, out CachedProcessIdentity cached))
+            {
+                if (!firstSightThisSweep)
+                {
+                    return cached.AccessDenied ? default : (cached.Path, cached.AppId);
+                }
+                if (cached.AccessDenied)
+                {
+                    return default;
+                }
+                // Verify PID has not been recycled by checking process creation timestamp once per sweep.
+                IntPtr verify = OpenProcess(0x1000, false, pid);
+                if (verify != IntPtr.Zero)
+                {
+                    try
+                    {
+                        if (NativeMethods.GetProcessTimes(verify, out long creation, out _, out _, out _) &&
+                            creation == cached.CreationTime)
+                        {
+                            return (cached.Path, cached.AppId);
+                        }
+                        return ReadAndCacheProcessIdentity(pid, verify, pathBuffer, appIdBuffer);
+                    }
+                    finally { CloseHandle(verify); }
+                }
+                _processCache[pid] = new CachedProcessIdentity(0, null, null, AccessDenied: true);
+                return default;
+            }
+
             IntPtr process = OpenProcess(0x1000, false, pid);
-            if (process == IntPtr.Zero) return default;
+            if (process == IntPtr.Zero)
+            {
+                _processCache[pid] = new CachedProcessIdentity(0, null, null, AccessDenied: true);
+                return default;
+            }
             try
             {
-                path.Clear();
-                int length = path.Capacity;
-                string? executable = QueryFullProcessImageName(process, 0, path, ref length) ? path.ToString() : null;
-                uint idLength = 0;
-                string? id = null;
-                if (GetApplicationUserModelId(process, ref idLength, null) == 122 && idLength is > 1 and < 32768)
-                {
-                    var value = new StringBuilder((int)idLength);
-                    if (GetApplicationUserModelId(process, ref idLength, value) == 0) id = value.ToString();
-                }
-                return processes[pid] = (executable, id);
+                return ReadAndCacheProcessIdentity(pid, process, pathBuffer, appIdBuffer);
             }
             finally { CloseHandle(process); }
         }
+
         NativeMethods.EnumWindows((hwnd, _) =>
         {
             try
             {
                 if (!IsApplicationWindow(hwnd)) return true;
                 var identity = Identity(hwnd);
-                result.Add(new(identity.Path, identity.Id, true));
+                _windowBuffer.Add(new(identity.Path, identity.Id, true));
                 // Classic UWP frames belong to ApplicationFrameHost; the child
                 // owns the actual app identity. Do not descend arbitrary apps.
-                if (string.Equals(Path.GetFileName(identity.Path), "ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
+                if (identity.Path is not null &&
+                    Path.GetFileName(identity.Path.AsSpan()).Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
+                {
                     EnumChildWindows(hwnd, (child, _) =>
                     {
                         var app = Identity(child);
-                        if (!string.IsNullOrEmpty(app.Id)) result.Add(new(app.Path, app.Id, true));
+                        if (!string.IsNullOrEmpty(app.Id)) _windowBuffer.Add(new(app.Path, app.Id, true));
                         return true;
                     }, IntPtr.Zero);
+                }
             }
             catch { /* A window may disappear between any two Win32 reads. */ }
             return true;
         }, IntPtr.Zero);
-        return result;
+
+        // Prune exited PIDs so recycled PIDs never inherit stale cache entries.
+        if (_processCache.Count > _seenPids.Count)
+        {
+            _stalePids.Clear();
+            foreach (uint pid in _processCache.Keys)
+            {
+                if (!_seenPids.Contains(pid)) _stalePids.Add(pid);
+            }
+            for (int i = 0; i < _stalePids.Count; i++)
+            {
+                _processCache.Remove(_stalePids[i]);
+            }
+        }
+
+        return _windowBuffer;
+    }
+
+    private (string? Path, string? Id) ReadAndCacheProcessIdentity(
+        uint pid,
+        IntPtr process,
+        StringBuilder pathBuffer,
+        StringBuilder appIdBuffer)
+    {
+        NativeMethods.GetProcessTimes(process, out long creation, out _, out _, out _);
+        pathBuffer.Clear();
+        int length = pathBuffer.Capacity;
+        string? executable = QueryFullProcessImageName(process, 0, pathBuffer, ref length) ? pathBuffer.ToString() : null;
+        uint idLength = (uint)appIdBuffer.Capacity;
+        string? id = null;
+        appIdBuffer.Clear();
+        int status = GetApplicationUserModelId(process, ref idLength, appIdBuffer);
+        if (status == 0 && idLength > 1)
+        {
+            id = appIdBuffer.ToString();
+        }
+        else if (status == 122 && idLength is > 1 and < 32768)
+        {
+            appIdBuffer.EnsureCapacity((int)idLength);
+            appIdBuffer.Clear();
+            if (GetApplicationUserModelId(process, ref idLength, appIdBuffer) == 0)
+                id = appIdBuffer.ToString();
+        }
+        _processCache[pid] = new CachedProcessIdentity(creation, executable, id, AccessDenied: false);
+        return (executable, id);
     }
 
     private static bool IsApplicationWindow(IntPtr hwnd) => IsWindowVisible(hwnd) &&
         (NativeMethods.GetWindowLongPtr(hwnd, NativeMethods.GWL_EXSTYLE).ToInt64() & NativeMethods.WS_EX_TOOLWINDOW) == 0 &&
         (NativeMethods.DwmGetWindowAttribute(hwnd, 14, out int cloaked, sizeof(int)) < 0 || cloaked == 0);
 
-    private static void CaptureFolders(object shell, HashSet<string> paths)
+    private void CaptureFolders(HashSet<string> paths)
     {
-        object? windows = null;
-        try
+        for (int attempt = 0; attempt < 2; attempt++)
         {
-            windows = ((dynamic)shell).Windows();
-            int count = ((dynamic)windows).Count;
-            for (int i = 0; i < count; i++)
+            IShellWindows? shellWindows = EnsureShellWindows();
+            if (shellWindows is null) return;
+            try
             {
-                object? window = null;
-                try
+                int count = shellWindows.Count;
+                for (int i = 0; i < count; i++)
                 {
-                    window = ((dynamic)windows).Item(i);
-                    if (window is null || !IsApplicationWindow(new IntPtr((long)((dynamic)window).HWND))) continue;
-                    string url = ((dynamic)window).LocationURL;
-                    if (Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsFile)
-                        paths.Add(Path.GetFullPath(uri.LocalPath));
+                    object? item = null;
+                    try
+                    {
+                        item = shellWindows.Item(i);
+                        if (item is not IWebBrowserApp browser) continue;
+                        IntPtr hwnd = new IntPtr(browser.HWND);
+                        if (hwnd == IntPtr.Zero || !IsApplicationWindow(hwnd)) continue;
+                        string? url = browser.LocationURL;
+                        if (!string.IsNullOrEmpty(url) && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.IsFile)
+                            paths.Add(Path.GetFullPath(uri.LocalPath));
+                    }
+                    catch { /* Closed/inaccessible Explorer tabs remain unconfirmed. */ }
+                    finally { ReleaseObject(item); }
                 }
-                catch { /* Closed/inaccessible Explorer tabs remain unconfirmed. */ }
-                finally { Release(window); }
+                return;
+            }
+            catch (COMException)
+            {
+                // Explorer restarted or RPC server disconnected; recreate IShellWindows once.
+                Release(ref _shellWindows);
+            }
+            catch
+            {
+                return;
             }
         }
-        catch { /* Shell unavailable: no folder may be confirmed. */ }
-        finally { Release(windows); }
     }
 
-    private static void Release(object? value)
+    private IShellWindows? EnsureShellWindows()
+    {
+        if (_shellWindows is not null) return _shellWindows;
+        try
+        {
+            Type? type = Type.GetTypeFromCLSID(ShellWindowsClsid);
+            if (type is not null) _shellWindows = Activator.CreateInstance(type) as IShellWindows;
+        }
+        catch
+        {
+            Release(ref _shellWindows);
+        }
+        return _shellWindows;
+    }
+
+    private static void Release<T>(ref T? value) where T : class
+    {
+        ReleaseObject(value);
+        value = null;
+    }
+
+    private static void ReleaseObject(object? value)
     {
         if (value is not null && Marshal.IsComObject(value)) Marshal.FinalReleaseComObject(value);
+    }
+
+    private static readonly Guid ShellWindowsClsid = new("9BA05972-F6A8-11CF-A442-00A0C90A8F39");
+
+    [ComImport]
+    [Guid("85CB6900-4D95-11CF-960C-0080C7F4EE85")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+    private interface IShellWindows
+    {
+        [DispId(0x60020000)]
+        int Count { get; }
+
+        [DispId(0)]
+        [return: MarshalAs(UnmanagedType.IDispatch)]
+        object? Item([In, MarshalAs(UnmanagedType.Struct)] object index);
+    }
+
+    [ComImport]
+    [Guid("0002DF05-0000-0000-C000-000000000046")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+    private interface IWebBrowserApp
+    {
+        [DispId(0x000000D3)]
+        string? LocationURL { get; }
+
+        [DispId(unchecked((int)0xFFFFFDFD))]
+        long HWND { get; }
     }
 
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);

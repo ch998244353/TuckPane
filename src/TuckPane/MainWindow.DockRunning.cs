@@ -14,6 +14,7 @@ public sealed partial class MainWindow
     private Canvas? _dockDotsLayer;
     private SolidColorBrush? _dockDotBrush;
     private readonly Dictionary<Border, Ellipse> _dockDots = [];
+    private readonly List<Border> _staleDockDots = [];
     internal bool WantsDockRunningState => IsDock && HoverViewportVisible && _appWindow is { IsVisible: true };
     internal bool IsOpenForDock => !_closing && IsExpanded && _appWindow is { IsVisible: true };
 
@@ -25,10 +26,19 @@ public sealed partial class MainWindow
             return;
         }
         if (_dockLayoutCommit.Pending) return;
-        foreach (Border removed in _dockDots.Keys.Where(host => !_hoverItems.ContainsKey(host)).ToArray())
+        if (_dockDots.Count > 0)
         {
-            _dockDotsLayer?.Children.Remove(_dockDots[removed]);
-            _dockDots.Remove(removed);
+            _staleDockDots.Clear();
+            foreach (Border host in _dockDots.Keys)
+            {
+                if (!_hoverItems.ContainsKey(host)) _staleDockDots.Add(host);
+            }
+            for (int i = 0; i < _staleDockDots.Count; i++)
+            {
+                Border removed = _staleDockDots[i];
+                _dockDotsLayer?.Children.Remove(_dockDots[removed]);
+                _dockDots.Remove(removed);
+            }
         }
         if (_dockDotsLayer is not null) _dockDotsLayer.Visibility = Visibility.Visible;
         float surfaceHeight = (float)ExpandedContentLayer.ActualHeight;
@@ -38,7 +48,7 @@ public sealed partial class MainWindow
             if (host.DataContext is not WidgetItem item || !_host.IsDockItemOpen(item) ||
                 DockRunningIconCenter(visual) is not Vector2 iconCenter)
             {
-                if (dot is not null) dot.Visibility = Visibility.Collapsed;
+                if (dot is not null && dot.Visibility != Visibility.Collapsed) dot.Visibility = Visibility.Collapsed;
                 continue;
             }
             if (dot is null)
@@ -49,16 +59,20 @@ public sealed partial class MainWindow
                     Canvas.SetZIndex(_dockDotsLayer, 2000);
                     ExpandedContentLayer.Children.Add(_dockDotsLayer);
                 }
-                _dockDotBrush ??= new SolidColorBrush(WindowRoot.RequestedTheme == ElementTheme.Dark
-                    ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black);
+                _dockDotBrush ??= new SolidColorBrush(_accessibilitySettings.HighContrast
+                    ? _uiSettings.UIElementColor(Windows.UI.ViewManagement.UIElementType.WindowText)
+                    : WindowRoot.RequestedTheme == ElementTheme.Dark
+                        ? Microsoft.UI.Colors.White : Microsoft.UI.Colors.Black);
                 dot = new Ellipse { Width = 4, Height = 4, IsHitTestVisible = false, Opacity = .78, Fill = _dockDotBrush };
+                Canvas.SetLeft(dot, 0);
+                Canvas.SetTop(dot, 0);
                 _dockDots[host] = dot;
                 _dockDotsLayer.Children.Add(dot);
             }
             Vector2 center = DockVisualMath.RunningDotCenter(_dockGeometry, surfaceHeight, iconCenter);
-            Canvas.SetLeft(dot, center.X - 2);
-            Canvas.SetTop(dot, center.Y - 2);
-            dot.Visibility = Visibility.Visible;
+            var targetTranslation = new Vector3(center.X - 2, center.Y - 2, 0);
+            if (dot.Translation != targetTranslation) dot.Translation = targetTranslation;
+            if (dot.Visibility != Visibility.Visible) dot.Visibility = Visibility.Visible;
         }
     }
 

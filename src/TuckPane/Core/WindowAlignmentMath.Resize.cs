@@ -13,11 +13,10 @@ internal static partial class WindowAlignmentMath
         int snapDistancePx, int releaseDistancePx, WindowAlignmentState previous)
     {
         int snap = Math.Max(0, snapDistancePx), release = Math.Max(snap, releaseDistancePx);
-        List<Candidate> Candidates(NativeMethods.RECT frame, bool vertical) =>
-            BuildCandidates(frame, work, targets, vertical)
+        IEnumerable<Candidate> Candidates(NativeMethods.RECT frame, bool vertical) =>
+            EnumerateCandidates(frame, work, targets, vertical)
                 .Where(candidate => IsDraggedEdge(edges, vertical, candidate.Key.MovingAnchor) &&
-                    Fits(ResizeEdge(frame, candidate, vertical), work, minimumWidth, minimumHeight))
-                .ToList();
+                    Fits(ResizeEdge(frame, candidate, vertical), work, minimumWidth, minimumHeight));
 
         Candidate? x = Select(Candidates(moving, true), previous.X, snap, release);
         NativeMethods.RECT aligned = x is Candidate horizontal ? ResizeEdge(moving, horizontal, true) : moving;
@@ -39,7 +38,7 @@ internal static partial class WindowAlignmentMath
         foreach (bool vertical in new[] { true, false })
         {
             WindowAlignmentKey? oldKey = vertical ? previous.X : previous.Y;
-            foreach (Candidate candidate in BuildCandidates(raw, work, targets, vertical))
+            foreach (Candidate candidate in EnumerateCandidates(raw, work, targets, vertical))
             {
                 if (!IsDraggedEdge(edges, vertical, candidate.Key.MovingAnchor)) continue;
                 bool locked = candidate.Key == oldKey;
@@ -78,7 +77,7 @@ internal static partial class WindowAlignmentMath
             return Select(options.Where(option => option.Vertical == vertical &&
                     Coordinate(chosen.Bounds, vertical, option.Candidate.Key.MovingAnchor) ==
                     Coordinate(option.Candidate.TargetBounds, vertical, option.Candidate.Key.TargetAnchor))
-                .Select(option => option.Candidate).ToList(), vertical ? previous.X : previous.Y, snap, release);
+                .Select(option => option.Candidate), vertical ? previous.X : previous.Y, snap, release);
         }
         return new(chosen.Scale, ResizeResult(chosen.Bounds, Matching(true), Matching(false)));
     }
@@ -90,9 +89,9 @@ internal static partial class WindowAlignmentMath
     }
 
     private static bool IsDraggedEdge(CanvasResizeEdge edges, bool vertical, WindowAlignmentAnchor anchor) =>
-        edges.HasFlag(vertical
+        (edges & (vertical
             ? anchor == WindowAlignmentAnchor.Start ? CanvasResizeEdge.Left : CanvasResizeEdge.Right
-            : anchor == WindowAlignmentAnchor.Start ? CanvasResizeEdge.Top : CanvasResizeEdge.Bottom);
+            : anchor == WindowAlignmentAnchor.Start ? CanvasResizeEdge.Top : CanvasResizeEdge.Bottom)) != 0;
 
     private static NativeMethods.RECT ResizeEdge(NativeMethods.RECT frame, Candidate candidate, bool vertical)
     {

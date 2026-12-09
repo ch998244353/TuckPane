@@ -7,9 +7,22 @@ using Windows.Storage;
 using System.Text.Json;
 using System.Xml.Linq;
 
+if (args is ["--release-437", ..])
+{
+    Release437Checks.Run(args.Length > 1 ? args[1] : null);
+    return;
+}
+
 if (args is ["--drag-scroll"])
 {
     DragScrollChecks.Run();
+    return;
+}
+
+if (args is ["--desktop-grid"])
+{
+    DesktopGridChecks.Run();
+    Console.WriteLine("PASS --desktop-grid: scale, occupied cells, nearest ties and tight cells.");
     return;
 }
 
@@ -443,15 +456,16 @@ if (args is ["--sep04-drag-stability"])
         watcherBlock.Contains("_watcherRefreshPosted", StringComparison.Ordinal),
         "FileSystemWatcher 事件没有使用原子 pending 标志合并刷新。");
 
-    // Refresh uses a cancellation/generation gate and performs filesystem
+    // Refresh uses the window's lifetime and a generation gate, and performs filesystem
     // enumeration off the UI thread.  Icon completion must be bounded rather
     // than issuing unbounded concurrent Shell work.
     Require(failures,
         mainSource.Contains("_catalogRefreshGeneration", StringComparison.Ordinal) &&
-        mainSource.Contains("_catalogRefreshCancellation", StringComparison.Ordinal) &&
+        ExtractBlock(mainSource, "private async Task FlushCatalogRefreshesAsync")
+            .Contains("_windowLifetime.Token", StringComparison.Ordinal) &&
         mainSource.Contains("Interlocked.Increment(ref _catalogRefreshGeneration)", StringComparison.Ordinal),
         "catalog refresh 缺少可取消、带 generation 的旧任务淘汰契约。");
-    string refreshBlock = ExtractBlock(mainSource, "private async Task RefreshCatalogCoreAsync");
+    string refreshBlock = ExtractBlock(mainSource, "private async Task<bool> RefreshCatalogCoreAsync");
     Require(failures,
         refreshBlock.Contains("Task.Run", StringComparison.Ordinal) &&
         refreshBlock.Contains("generation != Volatile.Read", StringComparison.Ordinal),
@@ -626,13 +640,12 @@ if (args is ["--sep04-drag-stability"])
         copyDirectoryBlock.Contains("CancellationToken", StringComparison.Ordinal) &&
         copyDirectoryBlock.Contains("ThrowIfCancellationRequested", StringComparison.Ordinal),
         "CopyDirectoryAsync 缺少递归枚举循环中的取消检查。");
-    string copyFileBlock = ExtractBlock(storageSource, "private static async Task CopyFileAsync");
+    string copyFileBlock = ExtractBlock(storageSource, "private static Task CopyFileAsync");
     Require(failures,
-        copyFileBlock.Contains("CancellationToken", StringComparison.Ordinal) &&
-        copyFileBlock.Contains("ReadAsync", StringComparison.Ordinal) &&
-        copyFileBlock.Contains("WriteAsync", StringComparison.Ordinal) &&
-        copyFileBlock.Contains("cancellationToken", StringComparison.Ordinal),
-        "CopyFileAsync 没有把取消 token 传递到异步读写 I/O。");
+        copyFileBlock.Contains("CopyFileEx", StringComparison.Ordinal) &&
+        copyFileBlock.Contains("cancellationToken.IsCancellationRequested", StringComparison.Ordinal) &&
+        copyFileBlock.Contains("return cancelCopy", StringComparison.Ordinal),
+        "CopyFileAsync 的 Windows 复制进度回调没有检查和传递取消。");
     string verifyBlock = ExtractBlock(storageSource, "private static void VerifyEquivalent");
     Require(failures,
         verifyBlock.Contains("CancellationToken", StringComparison.Ordinal) &&
@@ -1365,37 +1378,30 @@ if (args is ["--default-storage-directory"])
                 !migrated.Organizers.Single(item => item.Id == absoluteId).StorageOwnedByApp,
             "Schema 8 目录所有权没有按相对/绝对路径迁移。 ");
 
-        Guid fixedId = Guid.Parse("0123ABCD-4567-89AB-CDEF-0123456789AB");
-        string expected = Path.Combine(normalizedDefaultRoot, "收纳窗-0123abcd");
-        Require(AppPaths.CreateDefaultOrganizerStoragePath(defaultRoot, fixedId) == expected,
-            "固定 ID 没有生成精确的单层收纳窗-8位小写十六进制路径。 ");
-        string created = AppPaths.CreateDefaultOrganizerStorageDirectory(defaultRoot, fixedId, []);
+        string expected = Path.Combine(normalizedDefaultRoot, "测试收纳窗");
+        Require(AppPaths.CreateDefaultOrganizerStoragePath(defaultRoot, "测试收纳窗") == expected,
+            "默认收纳路径没有按窗口名称生成单层目录。 ");
+        string created = AppPaths.CreateDefaultOrganizerStorageDirectory(defaultRoot, "测试收纳窗", []);
         Require(created == expected && Directory.Exists(expected), "默认收纳目录没有自动创建。 ");
 
         string missingRoot = Path.Combine(root, "MissingRoot");
         bool missingRejected = false;
-        try { _ = AppPaths.CreateDefaultOrganizerStorageDirectory(missingRoot, Guid.NewGuid(), []); }
+        try { _ = AppPaths.CreateDefaultOrganizerStorageDirectory(missingRoot, "测试收纳窗", []); }
         catch (DirectoryNotFoundException) { missingRejected = true; }
         Require(missingRejected && !Directory.Exists(missingRoot), "缺失的默认根目录被重建或未被拒绝。 ");
 
-        bool occupiedRejected = false;
-        try { _ = AppPaths.CreateDefaultOrganizerStorageDirectory(defaultRoot, fixedId, []); }
-        catch (InvalidOperationException) { occupiedRejected = true; }
-        Require(occupiedRejected && Directory.Exists(expected), "已存在的目标目录没有阻止创建。 ");
+        string duplicateCreated = AppPaths.CreateDefaultOrganizerStorageDirectory(defaultRoot, "测试收纳窗", []);
+        Require(duplicateCreated == Path.Combine(normalizedDefaultRoot, "测试收纳窗 2") && Directory.Exists(duplicateCreated),
+            "同名已存在目录没有自动编号为 2。 ");
 
-        Guid overlapId = Guid.Parse("fedcba98-7654-3210-fedc-ba9876543210");
-        string overlapCandidate = AppPaths.CreateDefaultOrganizerStoragePath(defaultRoot, overlapId);
-        bool overlapRejected = false;
-        try
-        {
-            _ = AppPaths.CreateDefaultOrganizerStorageDirectory(
-                defaultRoot,
-                overlapId,
-                [Path.Combine(overlapCandidate, "Child")]);
-        }
-        catch (InvalidOperationException) { overlapRejected = true; }
-        Require(overlapRejected && !Directory.Exists(overlapCandidate),
-            "与现有目录重叠的目标没有被阻止，或被自动换 ID 创建。 ");
+        string overlapCandidate = AppPaths.CreateDefaultOrganizerStoragePath(defaultRoot, "重叠目录");
+        string overlapCreated = AppPaths.CreateDefaultOrganizerStorageDirectory(
+            defaultRoot,
+            "重叠目录",
+            [Path.Combine(overlapCandidate, "Child")]);
+        Require(overlapCreated == Path.Combine(normalizedDefaultRoot, "重叠目录 2") &&
+                !Directory.Exists(overlapCandidate) && Directory.Exists(overlapCreated),
+            "与现有目录重叠的目标没有自动跳过并顺延编号。 ");
 
         string manualStorage = Path.Combine(root, "ManualStorage");
         Directory.CreateDirectory(manualStorage);
@@ -5014,31 +5020,7 @@ Check(capturedAnchor.MonitorDevice == stationDisplay.Device && capturedAnchor.Sa
 Check(DisplayPlacementService.GetDisplay("missing-display").Device == DisplayPlacementService.GetDisplay().Device,
     "缺失显示器没有回退到主显示器。");
 
-var gridDisplay = new DisplayInfo(
-    "test-grid",
-    new NativeMethods.RECT { Left = 0, Top = 0, Right = 960, Bottom = 960 },
-    new NativeMethods.RECT { Left = 0, Top = 0, Right = 960, Bottom = 960 },
-    1);
-var gridSnapshot = new DesktopGridSnapshot(gridDisplay, 96, 96, [], true);
-DesktopGridPlacement smallPlacement = DesktopGridService.Find(gridSnapshot, [], null, 1.2)!;
-DesktopGridPlacement defaultPlacement = DesktopGridService.Find(gridSnapshot, [], null, 1.56)!;
-DesktopGridPlacement maximumPlacement = DesktopGridService.Find(gridSnapshot, [], null, 1.8)!;
-Check(smallPlacement.CompactScale == 1.2 && defaultPlacement.CompactScale == 1.56 && maximumPlacement.CompactScale == 1.8,
-    "定位网格没有使用请求的入口比例。");
-Check(smallPlacement.Bounds.Width < defaultPlacement.Bounds.Width &&
-      defaultPlacement.Bounds.Width < maximumPlacement.Bounds.Width &&
-      smallPlacement.Bounds.Height < defaultPlacement.Bounds.Height &&
-      defaultPlacement.Bounds.Height < maximumPlacement.Bounds.Height,
-    "定位入口尺寸没有随比例递增。");
-Check(maximumPlacement.Bounds.Width <= gridSnapshot.CellWidthPx &&
-      maximumPlacement.Bounds.Height <= gridSnapshot.CellHeightPx,
-    "定位入口超过了一个桌面网格。");
-var tightGridSnapshot = new DesktopGridSnapshot(gridDisplay, 64, 64, [], true);
-DesktopGridPlacement tightPlacement = DesktopGridService.Find(tightGridSnapshot, [], null, 1.2)!;
-Check(tightPlacement.CompactScale < 1.2 &&
-      tightPlacement.Bounds.Width <= tightGridSnapshot.CellWidthPx &&
-      tightPlacement.Bounds.Height <= tightGridSnapshot.CellHeightPx,
-    "极端桌面网格没有优先保持单格占用。");
+DesktopGridChecks.Run();
 
 Directory.Delete(logicRoot, recursive: true);
 Console.WriteLine("TuckPane logic checks: PASS");

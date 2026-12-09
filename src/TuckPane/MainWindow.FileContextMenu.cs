@@ -24,13 +24,7 @@ public sealed partial class MainWindow
                     _shellContextMenuOpen = true;
                     ContextMenu_Opening(null, EventArgs.Empty);
                 },
-                prepare: async () =>
-                {
-                    if (IsDocumentItem(item) && !await _host.FlushPortableWindowAsync(item.FullPath))
-                        throw new IOException(AppStrings.Get(item.Kind == WidgetItemKind.PortableTodo
-                            ? "TodoDragSaveFailed" : "NoteDragSaveFailed"));
-                    return !_closing;
-                },
+                prepare: () => Task.FromResult(!_closing),
                 create: () => ShellContextMenuService.Create(host, item.FullPath, _hwnd, screenPosition.Value),
                 handle: _ => Task.FromResult(false),
                 refresh: async () =>

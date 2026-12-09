@@ -35,8 +35,15 @@ public sealed partial class TodoWindow : Window
     private readonly TodoPlacementRecovery _placementRecovery;
     private readonly Windows.UI.ViewManagement.UISettings _uiSettings = new();
     private readonly ObservableCollection<TodoRow> _rows;
+    private readonly HashSet<TodoRow> _completingRows;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _saveTimer;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _completionTimer;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _idleReclaimTimer;
+    private readonly SecondaryWindowIdleTracker _idleTracker = new();
+    private long _idleReclaimGeneration;
+    private int _activeSaveCount;
+    private readonly PointerEventHandler _rootPointerWheelChangedHandler;
+    // A save or rename started before close can still release the managed gate.
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly TodoComposer _composer = new();
     private string _externalPath;
@@ -46,14 +53,17 @@ public sealed partial class TodoWindow : Window
     private IntPtr _hwnd;
     private bool _initialized;
     private bool _permanentClose;
+    private long _showRequestVersion;
     private bool _visibleValue;
     private bool _visible
     {
         get => _visibleValue;
         set
         {
+            if (value) ++_showRequestVersion;
             if (_visibleValue == value) return;
             _visibleValue = value;
+            RefreshCompletionTimer();
             _host.NotifyDockOpenStateChanged();
         }
     }
@@ -75,6 +85,7 @@ public sealed partial class TodoWindow : Window
         bool removedExpired = TodoRules.RemoveExpired(_document, DateTimeOffset.UtcNow) > 0;
         _rows = new ObservableCollection<TodoRow>(_document.Tasks.Select(task =>
             new TodoRow(task, _document.FontSize, _host.State.GlobalSettings.TodoShowSeparators)));
+        _completingRows = _rows.Where(row => row.Done).ToHashSet();
 
         InitializeComponent();
         ExtendsContentIntoTitleBar = true;
@@ -83,19 +94,25 @@ public sealed partial class TodoWindow : Window
         TaskList.ItemsSource = _rows;
         UpdateComposerMetrics();
         _uiSettings.TextScaleFactorChanged += TextScaleFactorChanged;
+        _rootPointerWheelChangedHandler = new PointerEventHandler(WindowRoot_PointerWheelChanged);
         WindowRoot.AddHandler(UIElement.PointerWheelChangedEvent,
-            new PointerEventHandler(WindowRoot_PointerWheelChanged), handledEventsToo: true);
+            _rootPointerWheelChangedHandler, handledEventsToo: true);
 
         _saveTimer = DispatcherQueue.CreateTimer();
         _saveTimer.Interval = TimeSpan.FromMilliseconds(350);
         _saveTimer.IsRepeating = false;
-        _saveTimer.Tick += async (_, _) => await FlushAsync();
+        _saveTimer.Tick += SaveTimer_Tick;
 
         _completionTimer = DispatcherQueue.CreateTimer();
-        _completionTimer.Interval = TimeSpan.FromMilliseconds(50);
-        _completionTimer.IsRepeating = true;
+        _completionTimer.IsRepeating = false;
         _completionTimer.Tick += CompletionTimer_Tick;
 
+        _idleReclaimTimer = DispatcherQueue.CreateTimer();
+        _idleReclaimTimer.Interval = SecondaryWindowIdleTracker.DefaultIdleTimeout;
+        _idleReclaimTimer.IsRepeating = false;
+        _idleReclaimTimer.Tick += IdleReclaimTimer_Tick;
+
+        Activated += TodoWindow_Activated;
         Closed += TodoWindow_Closed;
         ApplyLanguage();
         ApplyTheme();
@@ -138,6 +155,7 @@ public sealed partial class TodoWindow : Window
     internal void ShowAndActivate()
     {
         InitializeHostWindow();
+        CancelIdleReclaim();
         _visible = true;
         if (_appWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
             presenter.Restore(activateWindow: true);
@@ -150,7 +168,10 @@ public sealed partial class TodoWindow : Window
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_SHOWWINDOW |
             NativeMethods.SWP_NOOWNERZORDER);
         _ = NativeMethods.SetForegroundWindow(_hwnd);
-        _ = DispatcherQueue.TryEnqueue(UpdateTitlePassthrough);
+        _ = DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_permanentClose) UpdateTitlePassthrough();
+        });
     }
 
     internal void ApplyAlwaysOnTopSetting()
@@ -180,6 +201,7 @@ public sealed partial class TodoWindow : Window
 
     internal void HideForTray()
     {
+        CancelIdleReclaim();
         if (!_visible) return;
         _visible = false;
         _appWindow.Hide();
@@ -188,20 +210,24 @@ public sealed partial class TodoWindow : Window
     internal void RestoreFromTray()
     {
         if (_permanentClose) return;
+        CancelIdleReclaim();
         _visible = true;
         _appWindow.Show(activateWindow: false);
     }
 
     internal async Task HideAsync()
     {
-        if (_permanentClose) return;
-        await FlushAsync();
+        long showRequestVersion = _showRequestVersion;
+        if (_permanentClose || !await FlushAsync() || _permanentClose ||
+            showRequestVersion != _showRequestVersion) return;
         _visible = false;
         _appWindow.Hide();
+        ScheduleIdleReclaim();
     }
 
     internal async Task<bool> FlushAndHideForDragAsync()
     {
+        CancelIdleReclaim();
         bool wasVisible = _visible;
         if (!await FlushAsync()) throw new IOException(AppStrings.Get("TodoDragSaveFailed"));
         if (wasVisible)
@@ -215,6 +241,7 @@ public sealed partial class TodoWindow : Window
     internal void RestoreAfterDrag()
     {
         if (_permanentClose) return;
+        CancelIdleReclaim();
         _visible = true;
         _appWindow.Show(activateWindow: false);
     }
@@ -225,6 +252,7 @@ public sealed partial class TodoWindow : Window
     internal async Task ClosePermanentlyAsync()
     {
         if (_permanentClose) return;
+        CancelIdleReclaim();
         await FlushAsync();
         _permanentClose = true;
         Close();
@@ -233,17 +261,64 @@ public sealed partial class TodoWindow : Window
     internal void ClosePermanentlyWithoutSave()
     {
         if (_permanentClose) return;
+        CancelIdleReclaim();
         _saveTimer.Stop();
         _completionTimer.Stop();
         _permanentClose = true;
         Close();
     }
 
+    private void ScheduleIdleReclaim()
+    {
+        if (_permanentClose || _visible) return;
+        _idleReclaimGeneration = _idleTracker.MarkHiddenEligible(Environment.TickCount64);
+        _idleReclaimTimer.Stop();
+        _idleReclaimTimer.Interval = SecondaryWindowIdleTracker.DefaultIdleTimeout;
+        _idleReclaimTimer.Start();
+    }
+
+    private void CancelIdleReclaim()
+    {
+        _idleTracker.Cancel();
+        _idleReclaimTimer.Stop();
+    }
+
+    private void IdleReclaimTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    {
+        if (_permanentClose || _visible) return;
+        if (_saveTimer.IsRunning || _activeSaveCount > 0 || _saveGate.CurrentCount == 0 || _renaming)
+        {
+            ScheduleIdleReclaim();
+            return;
+        }
+        if (!_idleTracker.ShouldReclaim(_idleReclaimGeneration, Environment.TickCount64, SecondaryWindowIdleTracker.DefaultIdleTimeout))
+        {
+            return;
+        }
+        _host.ReclaimTodoWindow(this);
+    }
+
+    private void TodoWindow_Activated(object sender, WindowActivatedEventArgs args)
+    {
+        if (!_permanentClose && args.WindowActivationState != WindowActivationState.Deactivated)
+            RefreshCompletionTimer();
+    }
+
+    private async void SaveTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
+    {
+        if (_permanentClose) return;
+        try { await FlushAsync(); }
+        catch (Exception ex) { AppLogger.Error($"待办定时保存失败：{_externalPath}", ex); }
+    }
+
     internal void ApplyLanguage()
     {
         UpdateTitle();
-        AutomationProperties.SetName(NewTaskBox, AppStrings.Get("TodoAddPlaceholder"));
-        AutomationProperties.SetName(AddTaskButton, AppStrings.Get("TodoAddPlaceholder"));
+        string addTaskHint = AppStrings.Get("TodoAddPlaceholder");
+        NewTaskBox.PlaceholderText = addTaskHint;
+        AutomationProperties.SetName(NewTaskBox, addTaskHint);
+        AutomationProperties.SetName(AddTaskButton, addTaskHint);
+        ToolTipService.SetToolTip(AddTaskButton, addTaskHint);
         AutomationProperties.SetName(ColorButton, AppStrings.Get("TodoColor"));
         ToolTipService.SetToolTip(ColorButton, AppStrings.Get("TodoColor"));
         AutomationProperties.SetName(SeparatorsButton, AppStrings.Get("TodoSeparators"));
@@ -262,43 +337,59 @@ public sealed partial class TodoWindow : Window
         TodoTitleText.Text = name;
         AutomationProperties.SetName(TodoTitleText, name);
         AutomationProperties.SetHelpText(TodoTitleText, AppStrings.Get("TodoRenameHint"));
+        AutomationProperties.SetName(TodoTitleEditor, AppStrings.Get("ContextRename"));
     }
 
     private async Task<bool> FlushAsync()
     {
         _saveTimer.Stop();
-        await _saveGate.WaitAsync();
-        try { return await FlushCoreAsync(); }
-        finally { _saveGate.Release(); }
+        _activeSaveCount++;
+        try
+        {
+            await _saveGate.WaitAsync();
+            try { return await FlushCoreAsync(); }
+            finally { _saveGate.Release(); }
+        }
+        finally
+        {
+            _activeSaveCount--;
+        }
     }
 
     internal async Task BeginDirectoryRenameAsync()
     {
+        CancelIdleReclaim();
         _saveTimer.Stop();
         await _saveGate.WaitAsync();
-        if (await FlushCoreAsync())
+        try
         {
+            if (!await FlushCoreAsync() || _permanentClose) throw new IOException(AppStrings.Get("TodoDragSaveFailed"));
             WindowRoot.IsHitTestVisible = false;
-            return;
         }
-        _saveGate.Release();
-        throw new IOException(AppStrings.Get("TodoDragSaveFailed"));
+        catch
+        {
+            _saveGate.Release();
+            throw;
+        }
     }
 
     internal void EndDirectoryRename()
     {
-        WindowRoot.IsHitTestVisible = true;
-        _saveGate.Release();
+        try { if (!_permanentClose) WindowRoot.IsHitTestVisible = true; }
+        finally { _saveGate.Release(); }
     }
 
     private async Task<bool> FlushCoreAsync()
     {
+        if (_permanentClose) return false;
         try
         {
             _document.Tasks = _rows.Select(row => row.Task).ToList();
             _document.Placement = _placementRecovery.CaptureForSave(_document.Placement);
-            await _store.SaveTodoAsync(_externalPath, _document);
-            if (_saveErrorVisible)
+            string path = _externalPath;
+            PortableTodoDocument snapshot = CloneTodoSnapshot(_document);
+            await Task.Run(() => _store.SaveTodoAsync(path, snapshot));
+            if (!_permanentClose && _saveErrorVisible)
             {
                 ErrorBar.IsOpen = false;
                 _saveErrorVisible = false;
@@ -308,10 +399,33 @@ public sealed partial class TodoWindow : Window
         catch (Exception ex)
         {
             AppLogger.Error($"无法保存待办：{_externalPath}", ex);
-            ShowError(AppStrings.Format("TodoSaveErrorFormat", ex.Message), isSaveError: true);
+            if (!_permanentClose) ShowError(AppStrings.Format("TodoSaveErrorFormat", ex.Message), isSaveError: true);
             return false;
         }
     }
+
+    private static PortableTodoDocument CloneTodoSnapshot(PortableTodoDocument source) => new()
+    {
+        Version = source.Version,
+        Theme = source.Theme,
+        FontSize = source.FontSize,
+        Placement = source.Placement is null ? null : new PortableNotePlacement
+        {
+            MonitorDevice = source.Placement.MonitorDevice,
+            MonitorId = source.Placement.MonitorId,
+            XDip = source.Placement.XDip,
+            YDip = source.Placement.YDip,
+            WidthDip = source.Placement.WidthDip,
+            HeightDip = source.Placement.HeightDip
+        },
+        Tasks = source.Tasks.Select(task => new PortableTodoTask
+        {
+            Id = task.Id,
+            Text = task.Text,
+            Done = task.Done,
+            CompletedAtUtc = task.CompletedAtUtc
+        }).ToList()
+    };
 
     private void ScheduleSave()
     {
@@ -331,8 +445,10 @@ public sealed partial class TodoWindow : Window
         if (e.Key != Windows.System.VirtualKey.Enter) return;
         e.Handled = true;
         if (_composer.Submit(_document) is not PortableTodoTask task) return;
-        _rows.Add(new TodoRow(task, _document.FontSize, _host.State.GlobalSettings.TodoShowSeparators));
-        UpdateComposerMetrics();
+        _rows.Add(new TodoRow(task, _document.FontSize, _host.State.GlobalSettings.TodoShowSeparators)
+        {
+            SingleLineHeight = NewTaskEntry.Height
+        });
         RefreshComposer(focusAdd: true);
         ScheduleSave();
         _ = DispatcherQueue.TryEnqueue(() => NewTaskEntry.StartBringIntoView());
@@ -400,8 +516,11 @@ public sealed partial class TodoWindow : Window
     private void TaskCheckBox_Click(object sender, RoutedEventArgs e)
     {
         if (_syncingTaskCheckBox || sender is not CheckBox { Tag: TodoRow row } box) return;
-        TodoRules.SetDone(row.Task, box.IsChecked == true, DateTimeOffset.UtcNow);
-        row.RefreshVisual(DateTimeOffset.UtcNow);
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        TodoRules.SetDone(row.Task, box.IsChecked == true, now);
+        if (row.Done) _completingRows.Add(row);
+        else _completingRows.Remove(row);
+        row.RefreshVisual(now);
         RefreshCompletionTimer();
         ScheduleSave();
     }
@@ -432,6 +551,7 @@ public sealed partial class TodoWindow : Window
     private void DeleteTask_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not MenuFlyoutItem { Tag: TodoRow row }) return;
+        _completingRows.Remove(row);
         _rows.Remove(row);
         _document.Tasks.Remove(row.Task);
         RefreshCompletionTimer();
@@ -555,27 +675,41 @@ public sealed partial class TodoWindow : Window
     private void CompletionTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
-        foreach (TodoRow row in _rows) row.RefreshVisual(now);
-        TodoRow[] expired = _rows.Where(row =>
-            row.Task.Done &&
-            row.Task.CompletedAtUtc is DateTimeOffset completed &&
-            now.ToUniversalTime() - completed >= TodoRules.CompletionDelay).ToArray();
-        foreach (TodoRow row in expired)
+        bool animate = CanAnimateCompletion;
+        List<TodoRow>? expired = null;
+        foreach (TodoRow row in _completingRows)
         {
-            _rows.Remove(row);
-            _document.Tasks.Remove(row.Task);
+            if (TodoRules.IsCompletionExpired(row.Task, now)) (expired ??= []).Add(row);
+            else if (animate) row.RefreshVisual(now);
         }
-        if (expired.Length > 0)
+        if (expired is not null)
         {
+            foreach (TodoRow row in expired)
+            {
+                _completingRows.Remove(row);
+                _rows.Remove(row);
+                _document.Tasks.Remove(row.Task);
+            }
             ScheduleSave();
         }
         RefreshCompletionTimer();
     }
 
+    private bool CanAnimateCompletion => _visible && _uiSettings.AnimationsEnabled &&
+        _appWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored };
+
     private void RefreshCompletionTimer()
     {
-        if (_rows.Any(row => row.Done)) _completionTimer.Start();
-        else _completionTimer.Stop();
+        _completionTimer.Stop();
+        if (_completingRows.Count == 0 || _permanentClose) return;
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        bool animate = CanAnimateCompletion;
+        double delayMs = TimeSpan.FromHours(1).TotalMilliseconds;
+        foreach (TodoRow row in _completingRows)
+            delayMs = Math.Min(delayMs, TodoRules.GetNextCompletionUpdate(row.Task, now, animate).TotalMilliseconds);
+        _completionTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, Math.Ceiling(delayMs)));
+        _completionTimer.Start();
     }
 
     private void WindowRoot_PointerWheelChanged(object sender, PointerRoutedEventArgs e)
@@ -647,8 +781,11 @@ public sealed partial class TodoWindow : Window
         }
         finally
         {
-            ApplySeparatorSetting();
-            SeparatorsButton.IsEnabled = true;
+            if (!_permanentClose)
+            {
+                ApplySeparatorSetting();
+                SeparatorsButton.IsEnabled = true;
+            }
         }
     }
 
@@ -712,9 +849,14 @@ public sealed partial class TodoWindow : Window
     private void MinimizeButton_Click(object sender, RoutedEventArgs e)
     {
         if (_appWindow.Presenter is OverlappedPresenter presenter) presenter.Minimize();
+        RefreshCompletionTimer();
     }
 
-    private async void CloseButton_Click(object sender, RoutedEventArgs e) => await HideAsync();
+    private async void CloseButton_Click(object sender, RoutedEventArgs e)
+    {
+        try { await HideAsync(); }
+        catch (Exception ex) { AppLogger.Error($"隐藏待办失败：{_externalPath}", ex); }
+    }
 
     private void TodoTitleText_Tapped(object sender, TappedRoutedEventArgs e)
     {
@@ -751,7 +893,6 @@ public sealed partial class TodoWindow : Window
         _renameCommitInProgress = true;
         try
         {
-            if (!await FlushAsync()) return;
             _externalPath = await _host.RenameExternalTodoAsync(_externalPath, TodoTitleEditor.Text);
             EndRename();
             UpdateTitle();
@@ -798,34 +939,65 @@ public sealed partial class TodoWindow : Window
                 Math.Max(1, (int)Math.Ceiling(bounds.Height * scale))) ]);
     }
 
+    private long _restorePlacementVersion;
+
+    internal void FlushSyncForSessionEnd()
+    {
+        if (_permanentClose || !_saveTimer.IsRunning) return;
+        _saveTimer.Stop();
+        try
+        {
+            _document.Tasks = _rows.Select(row => row.Task).ToList();
+            _document.Placement = _placementRecovery.CaptureForSave(_document.Placement);
+            _store.SaveTodoSync(_externalPath, _document);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Error("Synchronous todo flush during Windows session end failed.", ex);
+        }
+    }
+
     private void RestorePlacement()
     {
         PortableNotePlacement placement = _placementRecovery.CaptureForSave(_document.Placement);
-        DisplayInfo display = DisplayPlacementService.GetDisplay(placement.MonitorDevice);
-        int width = (int)Math.Round(placement.WidthDip * display.Scale);
-        int height = (int)Math.Round(placement.HeightDip * display.Scale);
-        int left = string.IsNullOrWhiteSpace(placement.MonitorDevice)
+        DisplayInfo display = DisplayPlacementService.ResolveDisplay(placement.MonitorId, placement.MonitorDevice, out bool isFallback);
+        if (DisplayPlacementService.BackfillMonitorIdentity(placement, display, isFallback))
+        {
+            _document.Placement = placement;
+        }
+        int width = Math.Max(1, (int)Math.Round(placement.WidthDip * display.Scale));
+        int height = Math.Max(1, (int)Math.Round(placement.HeightDip * display.Scale));
+        bool hasSavedLocation = !string.IsNullOrWhiteSpace(placement.MonitorId) || !string.IsNullOrWhiteSpace(placement.MonitorDevice);
+        int left = !hasSavedLocation
             ? display.Work.Left + (display.Work.Width - width) / 2
             : display.Work.Left + (int)Math.Round(placement.XDip * display.Scale);
-        int top = string.IsNullOrWhiteSpace(placement.MonitorDevice)
+        int top = !hasSavedLocation
             ? display.Work.Top + (display.Work.Height - height) / 2
             : display.Work.Top + (int)Math.Round(placement.YDip * display.Scale);
-        NativeMethods.RECT bounds = DisplayPlacementService.Clamp(new NativeMethods.RECT
+        NativeMethods.RECT bounds = DisplayPlacementService.ClampOverlappedWindow(new NativeMethods.RECT
         {
             Left = left,
             Top = top,
             Right = left + width,
             Bottom = top + height
-        }, display.Work);
+        }, display.Work, DisplayPlacementService.TryGetOverlappedFrameInsets(_hwnd, display.Scale));
         _restoringPlacement = true;
+        long restoreVersion = ++_restorePlacementVersion;
         _appWindow.MoveAndResize(new RectInt32(bounds.Left, bounds.Top, bounds.Width, bounds.Height));
-        _restoringPlacement = false;
+        if (!DispatcherQueue.TryEnqueue(() =>
+            {
+                if (_restorePlacementVersion == restoreVersion) _restoringPlacement = false;
+            }))
+        {
+            _restoringPlacement = false;
+        }
     }
 
     private void AppWindow_Changed(AppWindow sender, AppWindowChangedEventArgs args)
     {
-        if (_restoringPlacement || (!args.DidPositionChange && !args.DidSizeChange) ||
+        if (_restoringPlacement || !_visible || (!args.DidPositionChange && !args.DidSizeChange) ||
             sender.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Restored }) return;
+        DisplayInfo? sizedDisplay = null;
         if (args.DidSizeChange)
         {
             DisplayInfo currentDisplay = DisplayPlacementService.ForBounds(new NativeMethods.RECT
@@ -835,6 +1007,7 @@ public sealed partial class TodoWindow : Window
                 Right = sender.Position.X + sender.Size.Width,
                 Bottom = sender.Position.Y + sender.Size.Height
             });
+            sizedDisplay = currentDisplay;
             int width = Math.Clamp(sender.Size.Width,
                 (int)Math.Round(MinimumWidthDip * currentDisplay.Scale),
                 (int)Math.Round(MaximumWidthDip * currentDisplay.Scale));
@@ -846,17 +1019,19 @@ public sealed partial class TodoWindow : Window
                 _restoringPlacement = true;
                 sender.Resize(new SizeInt32(width, height));
                 _restoringPlacement = false;
+                sizedDisplay = null;
             }
         }
         if (!NativeMethods.GetWindowRect(_hwnd, out NativeMethods.RECT bounds)) return;
-        DisplayInfo display = DisplayPlacementService.ForBounds(bounds);
+        DisplayInfo display = sizedDisplay ?? DisplayPlacementService.ForBounds(bounds);
         PortableNotePlacement? placement = _placementRecovery.CaptureWindowChange(new PortableNotePlacement
         {
             MonitorDevice = display.Device,
+            MonitorId = string.IsNullOrWhiteSpace(display.MonitorId) ? null : display.MonitorId,
             XDip = (bounds.Left - display.Work.Left) / display.Scale,
             YDip = (bounds.Top - display.Work.Top) / display.Scale,
-            WidthDip = bounds.Width / display.Scale,
-            HeightDip = bounds.Height / display.Scale
+            WidthDip = Math.Clamp(bounds.Width / display.Scale, MinimumWidthDip, MaximumWidthDip),
+            HeightDip = Math.Clamp(bounds.Height / display.Scale, MinimumHeightDip, MaximumHeightDip)
         }, sender.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored });
         if (placement is null) return;
         _document.Placement = placement;
@@ -872,12 +1047,23 @@ public sealed partial class TodoWindow : Window
 
     private void TodoWindow_Closed(object sender, WindowEventArgs args)
     {
+        CancelIdleReclaim();
         _uiSettings.TextScaleFactorChanged -= TextScaleFactorChanged;
+        WindowRoot.RemoveHandler(UIElement.PointerWheelChangedEvent, _rootPointerWheelChangedHandler);
         _saveTimer.Stop();
+        _saveTimer.Tick -= SaveTimer_Tick;
         _completionTimer.Stop();
+        _completionTimer.Tick -= CompletionTimer_Tick;
+        _idleReclaimTimer.Tick -= IdleReclaimTimer_Tick;
+        Activated -= TodoWindow_Activated;
+        Closed -= TodoWindow_Closed;
+        if (_appWindow is not null)
+        {
+            _appWindow.Changed -= AppWindow_Changed;
+            _appWindow.Closing -= AppWindow_Closing;
+        }
         _chrome?.Dispose();
         _chrome = null;
-        _saveGate.Dispose();
     }
 
     private void ShowError(string message, bool isSaveError = false)
@@ -905,6 +1091,7 @@ public sealed partial class TodoWindow : Window
         private bool _isEditing;
         private string _editText;
         private double _opacity = 1;
+        private bool _reportedDone;
         private bool _showSeparators;
         private double _singleLineHeight;
 
@@ -914,6 +1101,7 @@ public sealed partial class TodoWindow : Window
             _fontSize = fontSize;
             _showSeparators = showSeparators;
             _editText = task.Text;
+            _reportedDone = task.Done;
             RefreshVisual(DateTimeOffset.UtcNow);
         }
 
@@ -1010,6 +1198,8 @@ public sealed partial class TodoWindow : Window
         internal void RefreshVisual(DateTimeOffset now)
         {
             Opacity = TodoRules.GetOpacity(Task, now);
+            if (_reportedDone == Done) return;
+            _reportedDone = Done;
             OnPropertyChanged(nameof(Done));
             OnPropertyChanged(nameof(TextDecorations));
         }

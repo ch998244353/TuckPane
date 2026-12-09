@@ -23,7 +23,7 @@ public sealed partial class AppHost
                     if (_windows.TryGetValue(organizerId, out MainWindow? window)) window.RefreshOrganizerName();
                     if (definition.ContainerOrganizerId is Guid parentId && _windows.TryGetValue(parentId, out MainWindow? parent))
                         parent.RefreshContainedOrganizerName(organizerId, definition.Name);
-                    Console.RefreshOrganizerName(organizerId);
+                    Console?.RefreshOrganizerName(organizerId);
                 }
                 catch (Exception ex) { AppLogger.Error("收纳窗名称刷新失败。", ex); }
             }

@@ -98,6 +98,7 @@
   <data name="ItemCountMany" xml:space="preserve"><value>{0} 項目</value></data>
   <data name="GridLayoutFormat" xml:space="preserve"><value>{0}×{1}</value></data>
   <data name="ManageItemSummaryFormat" xml:space="preserve"><value>{0} · {1} · {2}</value></data>
+  <data name="ContextKeyboardNavigation" xml:space="preserve"><value>キーボードで操作</value></data>
   <data name="ContextManage" xml:space="preserve"><value>設定</value></data>
   <data name="ContextDuplicate" xml:space="preserve"><value>ウィンドウを複製</value></data>
   <data name="ContextSwitchMode" xml:space="preserve"><value>モードを切り替え</value></data>

@@ -1,4 +1,5 @@
 using TuckPane.Core;
+using TuckPane.Models;
 using TuckPane.Services;
 using Windows.Foundation;
 using Point = Windows.Foundation.Point;
@@ -12,8 +13,9 @@ internal static class FileMenuRecoveryChecks
         await CheckInvocation();
         await CheckInitialization();
         await CheckNativeGate();
+        await CheckLockedPortableMenuAsync();
         FontFileMenu422Checks.CheckModernMenuSource();
-        Console.WriteLine("PASS file menu recovery: captured coordinates, cancellation/reentry, single opaque invocation and controlled initialization deadline (fake sessions; no GUI or native Shell acceptance).");
+        Console.WriteLine("PASS file menu recovery: locked-file access, captured coordinates, cancellation/reentry, single opaque invocation and initialization deadline. No popup input automation.");
     }
 
     private static void CheckPosition()
@@ -176,6 +178,35 @@ internal static class FileMenuRecoveryChecks
         Require(next is not null, "Native worker termination must permit another session.");
         lease.Dispose();
         Require(gate.IsActive, "Disposing the old native lease again must not release the new owner.");
+    }
+
+    private static async Task CheckLockedPortableMenuAsync()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "TuckPane-locked-menu-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var store = new NoteStore(root);
+            string path = await store.CreatePortableAsync(root, "Locked document", new PortableNoteDocument { Html = "original" });
+            using var locked = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            await ExpectFailure<IOException>(store.SavePortableAsync(path, new PortableNoteDocument { Html = "draft" }));
+            Require(File.Exists(path), "A failed save must leave the locked document available for metadata commands.");
+            if (Environment.GetEnvironmentVariable("TUCKPANE_PROBE_SHELL_ON_LOCK") == "1")
+            {
+                using ShellMenuSession nativeMenu = await ShellMenuSession.OpenAsync(path, IntPtr.Zero, CancellationToken.None);
+                Console.WriteLine("Locked note save failed; the real Windows Shell initialized a menu for the same file without showing it.");
+            }
+
+            string route = File.ReadAllText(Path.Combine("src", "TuckPane", "MainWindow.FileContextMenu.cs"));
+            int create = route.IndexOf("create: () => ShellContextMenuService.Create", StringComparison.Ordinal);
+            Require(create >= 0 && !route[..create].Contains("FlushPortableWindowAsync", StringComparison.Ordinal),
+                "An unavailable document writer must not prevent the context menu from opening.");
+        }
+        finally
+        {
+            File.Delete(Path.Combine(root, "Locked document.tucknote"));
+            Directory.Delete(root);
+        }
     }
 
     private static Task Run(FileContextMenuGate gate, List<string> trace, FakeSession session, CancellationToken token = default) =>

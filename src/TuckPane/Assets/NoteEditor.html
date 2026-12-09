@@ -64,6 +64,7 @@
       'use strict';
       const editor = document.getElementById('editor');
       const handles = [...document.querySelectorAll('.handle')];
+      const inertDocument = document.createElement('template').content.ownerDocument;
       let selectedImage = null;
       let fontSize = 14;
       let resize = null;
@@ -77,6 +78,7 @@
       let editRevision = 0;
       let imageRequestId = 0;
       const imageRequests = new Map();
+      const validatedImageSources = new Set();
       const maximumHtmlLength = 64 * 1024 * 1024;
       const editorTopPadding = 14;
       const ruledLineHeightRatio = 1.8;
@@ -88,8 +90,12 @@
         return Math.round(value * scale) / scale;
       };
 
+      function normalizeFontSize(size) {
+        return Math.max(8, Math.min(48, Number(size) || 14));
+      }
+
       function applyFontMetrics(size) {
-        fontSize = Math.max(8, Math.min(48, Number(size) || 14));
+        fontSize = normalizeFontSize(size);
         const lineHeight = alignToDevicePixel(fontSize * ruledLineHeightRatio);
         const lowerGap = alignToDevicePixel(fontSize * ruledLowerGapRatio);
         const backgroundOffset = editorTopPadding - lowerGap;
@@ -99,12 +105,12 @@
         alignImagesToRuledGrid();
       }
 
-      function alignImageToRuledGrid(image) {
+      function alignImageToRuledGrid(image, height) {
         if (!editor.hasAttribute('data-ruled-lines')) {
           image.style.removeProperty('margin-bottom');
           return;
         }
-        const height = image.getBoundingClientRect().height;
+        height ??= image.getBoundingClientRect().height;
         if (height <= 0) return;
         const lineHeight = alignToDevicePixel(fontSize * ruledLineHeightRatio);
         const occupied = imageVerticalMargin + height + imageVerticalMargin;
@@ -115,32 +121,40 @@
       }
 
       function alignImagesToRuledGrid() {
-        editor.querySelectorAll('img').forEach(alignImageToRuledGrid);
+        editor.querySelectorAll('img').forEach(image => alignImageToRuledGrid(image));
       }
 
       const post = payload => window.chrome?.webview?.postMessage(payload);
       const scheduleChanged = () => {
         editRevision++;
         clearTimeout(notifyTimer);
-        notifyTimer = setTimeout(() => post({ type: 'changed', html: cleanHtml(editor.innerHTML), fontSize }), 350);
+        notifyTimer = setTimeout(() => post({ type: 'changed', html: serializeSafeHtml(editor), fontSize }), 350);
       };
 
       function cleanHtml(html) {
         const template = document.createElement('template');
         template.innerHTML = html || '';
-        const output = document.createElement('div');
+        return serializeSafeHtml(template.content);
+      }
+
+      function serializeSafeHtml(content) {
+        const output = inertDocument.createElement('div');
         const append = (source, target) => {
           for (const node of source.childNodes) {
             if (node.nodeType === Node.TEXT_NODE) {
-              target.append(document.createTextNode(node.textContent || ''));
+              target.append(inertDocument.createTextNode(node.textContent || ''));
               continue;
             }
             if (node.nodeType !== Node.ELEMENT_NODE) continue;
             const tag = node.tagName.toLowerCase();
             if (tag === 'img') {
               const src = node.getAttribute('src') || '';
-              if (!/^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(src)) continue;
-              const image = document.createElement('img');
+              if (!validatedImageSources.has(src)) {
+                if (!/^data:image\/(png|jpe?g|gif|webp);base64,[a-z0-9+/=\s]+$/i.test(src)) continue;
+                if (validatedImageSources.size >= 64) validatedImageSources.clear();
+                validatedImageSources.add(src);
+              }
+              const image = inertDocument.createElement('img');
               image.src = src;
               image.alt = node.getAttribute('alt') || pastedImageLabel;
               image.tabIndex = 0;
@@ -150,15 +164,15 @@
               continue;
             }
             if (tag === 'br') {
-              target.append(document.createElement('br'));
+              target.append(inertDocument.createElement('br'));
               continue;
             }
-            const container = tag === 'div' || tag === 'p' ? document.createElement('div') : target;
+            const container = tag === 'div' || tag === 'p' ? inertDocument.createElement('div') : target;
             append(node, container);
             if (container !== target) target.append(container);
           }
         };
-        append(template.content, output);
+        append(content, output);
         return output.innerHTML;
       }
 
@@ -185,9 +199,9 @@
         if (!target.image && !target.range.collapsed) {
           const removed = document.createElement('div');
           removed.appendChild(target.range.cloneContents());
-          replacedLength = cleanHtml(removed.innerHTML).length;
+          replacedLength = serializeSafeHtml(removed).length;
         }
-        if (command === 'insertHTML' && cleanHtml(editor.innerHTML).length - replacedLength + value.length > maximumHtmlLength) {
+        if (command === 'insertHTML' && serializeSafeHtml(editor).length - replacedLength + value.length > maximumHtmlLength) {
           post({ type: 'imageEditError', tooLarge: true });
           return false;
         }
@@ -268,7 +282,7 @@
 
       async function insertImageSources(sources, target) {
         try {
-          if (sources.reduce((sum, src) => sum + src.length, cleanHtml(editor.innerHTML).length) > maximumHtmlLength) {
+          if (sources.reduce((sum, src) => sum + src.length, serializeSafeHtml(editor).length) > maximumHtmlLength) {
             post({ type: 'imageEditError', tooLarge: true });
             return;
           }
@@ -306,6 +320,7 @@
       }
 
       function selectImage(image) {
+        if (resize && image !== selectedImage) finishImageResize(resize);
         if (selectedImage) selectedImage.removeAttribute('data-selected');
         selectedImage = image;
         if (selectedImage) selectedImage.setAttribute('data-selected', 'true');
@@ -392,13 +407,13 @@
         scheduleChanged();
       }
 
-      function positionHandles() {
+      function positionHandles(rect) {
         if (!selectedImage || !selectedImage.isConnected) {
           selectedImage = null;
           handles.forEach(handle => handle.hidden = true);
           return;
         }
-        const rect = selectedImage.getBoundingClientRect();
+        rect ??= selectedImage.getBoundingClientRect();
         const points = [[rect.left, rect.top], [rect.right, rect.top], [rect.left, rect.bottom], [rect.right, rect.bottom]];
         handles.forEach((handle, index) => {
           handle.hidden = false;
@@ -406,6 +421,32 @@
           handle.style.top = `${points[index][1] - 7}px`;
           handle.setAttribute('aria-valuenow', String(Math.round(rect.width)));
         });
+      }
+
+      function setSelectedImageWidth(width) {
+        const value = `${Math.round(width)}px`;
+        if (selectedImage.style.width === value) return false;
+        selectedImage.style.width = value;
+        const rect = selectedImage.getBoundingClientRect();
+        alignImageToRuledGrid(selectedImage, rect.height);
+        positionHandles(rect);
+        return true;
+      }
+
+      function applyImageResize(session) {
+        session.frame = 0;
+        if (resize !== session || !selectedImage?.isConnected || session.pendingX === null) return;
+        const delta = (session.pendingX - session.startX) * session.direction;
+        session.pendingX = null;
+        const width = Math.max(48, Math.min(editor.clientWidth - 40, session.width + delta));
+        if (setSelectedImageWidth(width)) session.changed = true;
+      }
+
+      function finishImageResize(session) {
+        if (session.frame) cancelAnimationFrame(session.frame);
+        applyImageResize(session);
+        resize = null;
+        if (session.changed) scheduleChanged();
       }
 
       editor.addEventListener('input', event => {
@@ -422,7 +463,7 @@
         requestAnimationFrame(() => post({ type: 'editorTiming', eventMs,
           frameMs: performance.now() - now, utcMs: Date.now() }));
       });
-      editor.addEventListener('scroll', positionHandles, { passive: true });
+      editor.addEventListener('scroll', () => positionHandles(), { passive: true });
       window.addEventListener('resize', () => {
         applyFontMetrics(fontSize);
         positionHandles();
@@ -490,13 +531,15 @@
         }
       });
       editor.addEventListener('cut', onCutText);
-      editor.addEventListener('wheel', event => {
-        if (!event.ctrlKey) return;
+      function onEditorWheel(event) {
+        if (!event.ctrlKey || event.deltaY === 0) return;
         event.preventDefault();
-        applyFontMetrics(fontSize + (event.deltaY < 0 ? 1 : -1));
+        const next = normalizeFontSize(fontSize + (event.deltaY < 0 ? 1 : -1));
+        if (next === fontSize) return;
+        applyFontMetrics(next);
         post({ type: 'fontSize', fontSize });
-        scheduleChanged();
-      }, { passive: false });
+      }
+      editor.addEventListener('wheel', onEditorWheel, { passive: false });
       editor.addEventListener('keydown', event => {
         if (!selectedImage || composing || event.isComposing) return;
         if (clearsImageSelection(event)) { selectImage(null); return; }
@@ -513,54 +556,68 @@
           event.preventDefault();
           const width = Math.max(48, Math.min(editor.clientWidth - 40,
             selectedImage.getBoundingClientRect().width + (event.key === 'ArrowRight' ? 8 : -8)));
-          selectedImage.style.width = `${Math.round(width)}px`;
-          alignImageToRuledGrid(selectedImage);
-          positionHandles();
-          scheduleChanged();
+          if (setSelectedImageWidth(width)) scheduleChanged();
         }
       });
 
       handles.forEach(handle => {
         handle.addEventListener('pointerdown', event => {
-          if (!selectedImage) return;
+          if (!selectedImage || resize || event.button !== 0) return;
           event.preventDefault();
           handle.setPointerCapture(event.pointerId);
           const rect = selectedImage.getBoundingClientRect();
-          resize = { pointerId: event.pointerId, startX: event.clientX, width: rect.width, direction: Number(handle.dataset.x) || 1 };
+          resize = { pointerId: event.pointerId, startX: event.clientX, width: rect.width,
+            direction: Number(handle.dataset.x) || 1, pendingX: null, frame: 0, changed: false };
         });
         handle.addEventListener('pointermove', event => {
-          if (!resize || resize.pointerId !== event.pointerId || !selectedImage) return;
-          const delta = (event.clientX - resize.startX) * resize.direction;
-          const width = Math.max(48, Math.min(editor.clientWidth - 40, resize.width + delta));
-          selectedImage.style.width = `${Math.round(width)}px`;
-          selectedImage.style.height = 'auto';
-          alignImageToRuledGrid(selectedImage);
-          positionHandles();
+          const session = resize;
+          if (!session || session.pointerId !== event.pointerId) return;
+          session.pendingX = event.clientX;
+          if (!session.frame) session.frame = requestAnimationFrame(() => applyImageResize(session));
         });
         const finish = event => {
           if (!resize || resize.pointerId !== event.pointerId) return;
-          resize = null;
-          scheduleChanged();
+          finishImageResize(resize);
         };
         handle.addEventListener('pointerup', finish);
         handle.addEventListener('pointercancel', finish);
+        handle.addEventListener('lostpointercapture', finish);
       });
+
+      function setLanguage(placeholder, languageTag, imageLabel, resizeLabel) {
+        document.documentElement.lang = languageTag || 'en-US';
+        editor.dataset.placeholder = placeholder || '';
+        editor.setAttribute('aria-label', placeholder || 'Note content');
+        handles.forEach(handle => handle.setAttribute('aria-label', resizeLabel || 'Resize image'));
+        const previousImageLabel = pastedImageLabel;
+        pastedImageLabel = imageLabel || 'Pasted image';
+        if (previousImageLabel === pastedImageLabel) return;
+        editor.querySelectorAll('img').forEach(image => {
+          if (image.alt === previousImageLabel) image.alt = pastedImageLabel;
+        });
+      }
+
+      function getState(includeUntouched = true) {
+        if (!includeUntouched && documentEpoch === 0) return {};
+        if (!includeUntouched && editRevision === 0 && !resize?.changed) return { fontSize };
+        return { html: serializeSafeHtml(editor), fontSize };
+      }
 
       window.__tuckpane = {
         load(html, size, palette, ruledLines, placeholder, languageTag, imageLabel, resizeLabel, traceInput = false) {
           documentEpoch++;
           imageRequests.clear();
+          validatedImageSources.clear();
           selectImage(null);
+          clearTimeout(notifyTimer);
+          editRevision = 0;
           diagnostics = Boolean(traceInput);
-          document.documentElement.lang = languageTag || 'en-US';
-          pastedImageLabel = imageLabel || 'Pasted image';
-          handles.forEach(handle => handle.setAttribute('aria-label', resizeLabel || 'Resize image'));
+          setLanguage(placeholder, languageTag, imageLabel, resizeLabel);
           editor.innerHTML = cleanHtml(html);
           editor.querySelectorAll('img').forEach(image => {
             image.alt = pastedImageLabel;
             if (!image.complete) image.addEventListener('load', () => alignImageToRuledGrid(image), { once: true });
           });
-          editor.dataset.placeholder = placeholder || '';
           applyFontMetrics(size);
           for (const [key, value] of Object.entries(palette || {}))
             document.documentElement.style.setProperty(`--${key}`, String(value));
@@ -572,10 +629,11 @@
           for (const [key, value] of Object.entries(palette || {}))
             document.documentElement.style.setProperty(`--${key}`, String(value));
         },
+        setLanguage,
         setRuledLines,
         imageCommand,
         completeImageClipboard,
-        getState() { return { html: cleanHtml(editor.innerHTML), fontSize }; }
+        getState
       };
       post({ type: 'shellReady' });
     })();

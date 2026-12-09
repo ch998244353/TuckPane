@@ -28,9 +28,9 @@ public sealed partial class AppHost
             if (_windows.TryGetValue(item.Id, out var ownWindow) && ownWindow.IsExpanded)
                 display = ownWindow.UnifiedExpandedDisplay;
             else if (remember && item.ExpandedPosition is { } saved)
-                display = displays.FirstOrDefault(d => d.Device == saved.MonitorDevice) ?? displays[0];
+                display = DisplayPlacementService.ResolveDisplay(displays, saved.MonitorId, saved.MonitorDevice, out _);
             else if (_windows.TryGetValue(anchor.Id, out MainWindow? window)) display = window.UnifiedExpandedDisplay;
-            else display = displays.FirstOrDefault(d => d.Device == anchor.Position?.MonitorDevice) ?? displays[0];
+            else display = DisplayPlacementService.ResolveDisplay(displays, anchor.Position?.MonitorId, anchor.Position?.MonitorDevice, out _);
             NativeMethods.RECT work = DisplayPlacementService.GetExpandedWorkArea(display);
             return new UnifiedExpandedTarget(item, work.Width / display.Scale,
                 Math.Max(1, work.Height / display.Scale - DisplayPlacementService.ExpandedTitleBandDip));
@@ -102,7 +102,7 @@ public sealed partial class AppHost
         if (_unifiedDisplayRefreshQueued || _applyingUnifiedExpanded ||
             !(State.GlobalSettings.UseUniformIconExpandedSize || State.GlobalSettings.UseUniformCompactExpandedSize)) return;
         _unifiedDisplayRefreshQueued = true;
-        _dispatcher.TryEnqueue(async () =>
+        if (!_dispatcher.TryEnqueue(async () =>
         {
             _unifiedDisplayRefreshQueued = false;
             try
@@ -112,7 +112,10 @@ public sealed partial class AppHost
                 if (_unifiedExpandedChanges.Capture(State) is not null) await SaveStateAsync();
             }
             catch (Exception ex) { AppLogger.Error("无法更新统一展开大小。", ex); Console?.ShowUnifiedExpandedError(ex); }
-        });
+        }))
+        {
+            _unifiedDisplayRefreshQueued = false;
+        }
     }
 
     private void RestoreUnifiedExpandedWindows()

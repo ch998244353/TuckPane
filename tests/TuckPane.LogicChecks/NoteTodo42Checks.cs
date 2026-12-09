@@ -24,12 +24,16 @@ internal static class NoteTodo42Checks
         }
         finally
         {
-            Environment.SetEnvironmentVariable("TUCKPANE_TEST_ROOT", previousRoot);
-            string fullRoot = Path.GetFullPath(root);
-            Require(Path.GetDirectoryName(fullRoot) == Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar) &&
-                Path.GetFileName(fullRoot).StartsWith("TuckPane-note-todo-42-", StringComparison.Ordinal),
-                "Refusing cleanup outside the isolated fixture directory.");
-            Directory.Delete(fullRoot, recursive: true);
+            try { await AppLogger.FlushAsync(); }
+            finally
+            {
+                Environment.SetEnvironmentVariable("TUCKPANE_TEST_ROOT", previousRoot);
+                string fullRoot = Path.GetFullPath(root);
+                Require(Path.GetDirectoryName(fullRoot) == Path.GetFullPath(Path.GetTempPath()).TrimEnd(Path.DirectorySeparatorChar) &&
+                    Path.GetFileName(fullRoot).StartsWith("TuckPane-note-todo-42-", StringComparison.Ordinal),
+                    "Refusing cleanup outside the isolated fixture directory.");
+                Directory.Delete(fullRoot, recursive: true);
+            }
         }
     }
 

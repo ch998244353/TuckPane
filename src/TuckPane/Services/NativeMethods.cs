@@ -53,10 +53,19 @@ internal static class NativeMethods
     internal const uint LWA_ALPHA = 0x00000002;
     internal const uint MONITOR_DEFAULTTONEAREST = 2;
     internal const uint MONITOR_DEFAULTTOPRIMARY = 1;
+    internal const uint MONITORINFOF_PRIMARY = 1;
+    internal const uint EDD_GET_DEVICE_INTERFACE_NAME = 1;
+    internal const uint DISPLAY_DEVICE_ACTIVE = 0x00000001;
+    internal const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
     internal const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     internal const int DWMWA_BORDER_COLOR = 34;
     internal const int DWMWA_VISIBLE_FRAME_BORDER_THICKNESS = 37;
     internal const int DWMWA_USE_HOSTBACKDROPBRUSH = 17;
+    internal const uint WM_NULL = 0x0000;
+    internal const uint WM_QUERYENDSESSION = 0x0011;
+    internal const uint WM_ENDSESSION = 0x0016;
+    internal const uint WM_DISPLAYCHANGE = 0x007E;
+    internal const uint WM_DPICHANGED = 0x02E0;
     internal const int DWMWCP_DONOTROUND = 1;
     internal const int DWMWCP_ROUND = 2;
     internal const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
@@ -121,6 +130,8 @@ internal static class NativeMethods
     internal const uint NIF_TIP = 0x00000004;
     internal const uint NIF_INFO = 0x00000010;
     internal const uint NOTIFYICON_VERSION_4 = 4;
+    internal const int NIN_SELECT = 0x0400;
+    internal const int NIN_KEYSELECT = 0x0401;
     internal const uint NIIF_INFO = 0x00000001;
     internal const uint NIIF_WARNING = 0x00000002;
     internal const uint IMAGE_ICON = 1;
@@ -211,6 +222,17 @@ internal static class NativeMethods
         public RECT rcWork;
         public uint dwFlags;
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string szDevice;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    internal struct DISPLAY_DEVICE
+    {
+        public int cb;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+        public uint StateFlags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -444,6 +466,9 @@ internal static class NativeMethods
     [DllImport("user32.dll", EntryPoint = "RegisterClassExW", CharSet = CharSet.Unicode, SetLastError = true)]
     internal static extern ushort RegisterClassEx(ref WNDCLASSEX windowClass);
 
+    [DllImport("user32.dll", EntryPoint = "RegisterWindowMessageW", CharSet = CharSet.Unicode)]
+    internal static extern uint RegisterWindowMessage(string name);
+
     [DllImport("user32.dll", EntryPoint = "DefWindowProcW")]
     internal static extern IntPtr DefWindowProc(IntPtr hWnd, uint message, UIntPtr wParam, IntPtr lParam);
 
@@ -543,6 +568,17 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr clip, MonitorEnumProc callback, IntPtr data);
 
+    [DllImport("user32.dll", EntryPoint = "EnumDisplayDevicesW", CharSet = CharSet.Unicode)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool EnumDisplayDevices(string? lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
+    [DllImport("user32.dll")]
+    internal static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
+
+    internal const int SM_CXSIZEFRAME = 32;
+    internal const int SM_CYSIZEFRAME = 33;
+    internal const int SM_CXPADDEDBORDER = 92;
+
     [DllImport("user32.dll")]
     internal static extern uint GetDpiForWindow(IntPtr hWnd);
 
@@ -580,9 +616,15 @@ internal static class NativeMethods
     internal static extern bool PostMessage(IntPtr hWnd, uint message, UIntPtr wParam, IntPtr lParam);
 
 
+    internal const uint PM_NOREMOVE = 0x0000;
+
     [DllImport("user32.dll", EntryPoint = "PostThreadMessageW")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool PostThreadMessage(uint threadId, uint message, UIntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll", EntryPoint = "PeekMessageW")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool PeekMessage(out MSG message, IntPtr hWnd, uint minimum, uint maximum, uint removeMessage);
 
     [DllImport("user32.dll", EntryPoint = "GetMessageW")]
     internal static extern int GetMessage(out MSG message, IntPtr hWnd, uint minimum, uint maximum);
@@ -597,6 +639,10 @@ internal static class NativeMethods
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool IsWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool IsWindowVisible(IntPtr hWnd);
 
     [DllImport("user32.dll")]
     internal static extern IntPtr SetWindowsHookEx(int hookId, HookProc callback, IntPtr module, uint threadId);
@@ -646,11 +692,34 @@ internal static class NativeMethods
     [return: MarshalAs(UnmanagedType.Bool)]
     internal static extern bool CloseHandle(IntPtr handle);
 
+    [DllImport("kernel32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool GetProcessTimes(
+        IntPtr process,
+        out long creationTime,
+        out long exitTime,
+        out long kernelTime,
+        out long userTime);
+
+    internal const int BLACK_BRUSH = 4;
+
+    [DllImport("gdi32.dll")]
+    internal static extern IntPtr GetStockObject(int fnObject);
+
+    internal const int ERROR_ALREADY_EXISTS = 183;
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateDirectoryW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool CreateDirectory(string pathName, IntPtr securityAttributes);
+
     [DllImport("dwmapi.dll")]
     internal static extern int DwmSetWindowAttribute(IntPtr hWnd, int attribute, ref int value, int size);
 
     [DllImport("dwmapi.dll")]
     internal static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
+
+    [DllImport("dwmapi.dll")]
+    internal static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out RECT value, int size);
 
     [DllImport("dwmapi.dll")]
     internal static extern int DwmExtendFrameIntoClientArea(IntPtr hWnd, ref MARGINS margins);
@@ -660,6 +729,10 @@ internal static class NativeMethods
 
     [DllImport("dcomp.dll")]
     private static extern int DCompositionBoostCompositorClock([MarshalAs(UnmanagedType.Bool)] bool enable);
+
+    private static readonly TuckPane.Core.CompositorClockBooster CompositorClock = new(TrySetCompositorClockBoost);
+
+    internal static TuckPane.Core.CompositorClockBoostLease AcquireCompositorClockBoost() => CompositorClock.Acquire();
 
     internal static bool TrySetCompositorClockBoost(bool enabled)
     {

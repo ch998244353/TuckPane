@@ -22,8 +22,10 @@ public static class AppLogger
         _ => DiagnosticStage.Notice
     }, origin: name);
 
-    public static bool PerformanceTraceEnabled =>
+    private static readonly bool PerformanceTraceEnabledValue =
         string.Equals(Environment.GetEnvironmentVariable("TUCKPANE_PERF_TRACE"), "1", StringComparison.Ordinal);
+
+    public static bool PerformanceTraceEnabled => PerformanceTraceEnabledValue;
     public static void Performance(string message, [CallerMemberName] string caller = "")
     {
         // Normal performance samples are intentionally not persisted, including opt-in legacy tracing.

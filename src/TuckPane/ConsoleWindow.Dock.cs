@@ -40,6 +40,7 @@ public sealed partial class ConsoleWindow
         _manageChangeVersion++;
         _stateSaveTimer.Stop();
         _stateSaveTimer.Start();
+        if (!NativeMethods.IsWindowVisible(Hwnd)) ScheduleIdleReclaim();
     }
 
     internal void RefreshDockSettings(OrganizerDefinition dock)
@@ -89,7 +90,7 @@ public sealed partial class ConsoleWindow
         bool dock = AddedPlacementMode == OrganizerPlacementMode.Dock;
         AddDockSettingsCard.Visibility = dock ? Visibility.Visible : Visibility.Collapsed;
         AddExpandedContentModeCard.Visibility = dock ? Visibility.Collapsed : Visibility.Visible;
-        if (!_addNameWasEdited && !_loadingCreation)
+        if (!_addNameWasEdited && !_loadingCreation && string.IsNullOrWhiteSpace(_addStoragePath))
         {
             _loadingDefaultName = true;
             AddNameBox.Text = dock ? AppStrings.Get("NavDocks") : _defaultAddName;

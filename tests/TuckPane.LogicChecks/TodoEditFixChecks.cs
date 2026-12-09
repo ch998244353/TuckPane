@@ -1,5 +1,6 @@
 using System.Xml.Linq;
 using TuckPane;
+using TuckPane.Core;
 using TuckPane.Models;
 
 internal static class TodoEditFixChecks
@@ -49,6 +50,61 @@ internal static class TodoEditFixChecks
         Console.WriteLine("PASS todo-edit-fixes: cancel, blank input, reopening and enlarged font size.");
         CheckXamlContract();
         Console.WriteLine("PASS todo-edit-fixes: matching font declarations and no undo button or dedicated column. No GUI.");
+        CheckCompletionNotifications();
+        CheckCompletionDeadlines();
+    }
+
+    private static void CheckCompletionNotifications()
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        var task = new PortableTodoTask { Text = "完成状态" };
+        var completed = new TodoWindow.TodoRow(task, 14);
+        var unchanged = new TodoWindow.TodoRow(new PortableTodoTask { Text = "还未完成" }, 14);
+        int doneNotifications = 0;
+        int unchangedNotifications = 0;
+        completed.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(TodoWindow.TodoRow.Done) or nameof(TodoWindow.TodoRow.TextDecorations))
+                doneNotifications++;
+        };
+        unchanged.PropertyChanged += (_, _) => unchangedNotifications++;
+
+        TodoRules.SetDone(task, true, now);
+        completed.RefreshVisual(now);
+        for (int tick = 1; tick <= 60; tick++)
+        {
+            DateTimeOffset time = now.AddMilliseconds(tick * 50);
+            completed.RefreshVisual(time);
+            unchanged.RefreshVisual(time);
+        }
+        Require(completed.Opacity == 0, "A completed task must reach zero opacity at its deadline.");
+        TodoRules.SetDone(task, false, now.AddSeconds(3));
+        completed.RefreshVisual(now.AddSeconds(3));
+        Require(completed.Opacity == 1 && !completed.Done, "Undo must restore the task opacity.");
+        Console.WriteLine($"Completion notifications: changing row={doneNotifications}; unchanged row={unchangedNotifications}.");
+        Require(doneNotifications == 4 && unchangedNotifications == 0,
+            "Notify checkbox and strike-through bindings only when the completed state changes.");
+    }
+
+    private static void CheckCompletionDeadlines()
+    {
+        DateTimeOffset now = DateTimeOffset.UnixEpoch;
+        var task = new PortableTodoTask { Text = "完成动画" };
+        TodoRules.SetDone(task, true, now);
+        TimeSpan idle = TodoRules.CompletionDelay - TodoRules.FadeDuration;
+        Require(TodoRules.GetNextCompletionUpdate(task, now, animate: true) == idle,
+            "A visible task must not poll during the undo grace period.");
+        Require(TodoRules.GetNextCompletionUpdate(task, now, animate: false) == TodoRules.CompletionDelay,
+            "A hidden task only needs a wake-up when it expires.");
+        Require(TodoRules.GetNextCompletionUpdate(task, now + idle, animate: true) == TimeSpan.FromMilliseconds(16),
+            "A visible task should update during its fade.");
+        DateTimeOffset deadline = now + TodoRules.CompletionDelay;
+        Require(TodoRules.GetNextCompletionUpdate(task, deadline.AddMilliseconds(-7), animate: true) ==
+                TimeSpan.FromMilliseconds(7) && !TodoRules.IsCompletionExpired(task, deadline.AddMilliseconds(-1)) &&
+                TodoRules.IsCompletionExpired(task, deadline), "The final update must reach the exact expiration deadline.");
+        TodoRules.SetDone(task, false, deadline);
+        Require(!TodoRules.IsCompletionExpired(task, deadline), "Undo must cancel expiration of an unchecked task.");
+        Console.WriteLine("PASS todo completion: grace period, foreground fade, background deadline, expiry and undo.");
     }
 
     private static void CheckCurrentInputAndRepeatedCommit()

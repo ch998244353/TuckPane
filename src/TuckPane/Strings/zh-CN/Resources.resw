@@ -98,6 +98,7 @@
   <data name="ItemCountMany" xml:space="preserve"><value>{0} 项</value></data>
   <data name="GridLayoutFormat" xml:space="preserve"><value>{0}×{1}</value></data>
   <data name="ManageItemSummaryFormat" xml:space="preserve"><value>{0} · {1} · {2}</value></data>
+  <data name="ContextKeyboardNavigation" xml:space="preserve"><value>键盘操作</value></data>
   <data name="ContextManage" xml:space="preserve"><value>设置</value></data>
   <data name="ContextDuplicate" xml:space="preserve"><value>窗口复制</value></data>
   <data name="ContextSwitchMode" xml:space="preserve"><value>模式切换</value></data>
