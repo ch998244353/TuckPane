@@ -108,6 +108,7 @@ public sealed partial class MainWindow : IExpansionModeView
         if (!_runtimeVisible || IsContained || _hwnd == IntPtr.Zero)
         {
             _pendingExpansionModeApply = true;
+            QueueFlushPendingDisplayTopologyRefresh();
             return;
         }
         _expanded = mode == OrganizerExpansionMode.AlwaysExpanded && OrganizerExpansion.CanEnable(_definition);
@@ -123,6 +124,7 @@ public sealed partial class MainWindow : IExpansionModeView
         ApplyBounds(_expanded ? bounds : _compactBounds, show: true, preserveZOrder: true);
         _desktopLayer?.SetExpanded(_expanded, showWindow: false);
         UpdateCanvasResizeEdgeWindows(show: _expanded);
+        QueueFlushPendingDisplayTopologyRefresh();
         if (_expanded)
         {
             _host.NotifyPermanentExpanded(this);

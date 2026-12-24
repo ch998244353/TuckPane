@@ -150,9 +150,9 @@ public sealed partial class MainWindow
             Child = content, Width = item.BaseBounds.Width, Height = item.BaseBounds.Height,
             Background = _transparentItemBrush,
             DataContext = host.DataContext, Tag = host.Tag, Clip = item.Clip,
-            Visibility = Visibility.Collapsed, IsHitTestVisible = false
+            Opacity = 0, IsHitTestVisible = false
         };
-        Mirror(proxy, UIElement.OpacityProperty, host, nameof(UIElement.Opacity));
+        Mirror(content, UIElement.OpacityProperty, host, nameof(UIElement.Opacity));
         // Prepare and measure once before replacing the original. Subsequent hover
         // enter/leave frames keep this same tree, including the resting frame.
         proxy.SizeChanged += (_, _) =>
@@ -203,6 +203,7 @@ public sealed partial class MainWindow
         HideHoverProxy(item);
         if (item.Proxy is { } proxy)
         {
+            if (proxy.Child is FrameworkElement child) child.ClearValue(UIElement.OpacityProperty);
             proxy.ClearValue(UIElement.OpacityProperty);
             proxy.Clip = null;
             proxy.Child = null;
@@ -212,18 +213,32 @@ public sealed partial class MainWindow
         item.ProxyIcon = null;
     }
 
-    private static void HideHoverProxy(HoverItemVisual item)
+    private static void HideHoverProxy(HoverItemVisual item, UIElement? activeCaptureOwner = null)
     {
         if (item.Proxy is { } proxy)
         {
-            proxy.Visibility = Visibility.Collapsed;
-            proxy.IsHitTestVisible = false;
+            proxy.Opacity = 0;
+            // Keep IsHitTestVisible=true while this proxy holds active drag pointer capture;
+            // clearing it synchronously drops capture in WinUI and aborts Dock/CompactList reorder.
+            if (!ReferenceEquals(activeCaptureOwner, proxy))
+            {
+                proxy.IsHitTestVisible = false;
+            }
         }
         item.Presented = false;
         item.Content.Opacity = 1;
         item.VisibleBounds = default;
         item.Translation = Vector2.Zero;
         item.RenderScale = 1;
+    }
+
+    private bool IsPresentedHoverProxy(UIElement element)
+    {
+        foreach (HoverItemVisual item in _hoverItems.Values)
+        {
+            if (ReferenceEquals(item.Proxy, element)) return item.Presented;
+        }
+        return false;
     }
 
     // Exclude the fixed bounce gutter from persisted position and drag geometry.
@@ -345,9 +360,10 @@ public sealed partial class MainWindow
         if (region == IntPtr.Zero) return;
         if (hasActiveBounce)
         {
-            // Cover the full overflow strip once for the duration of the bounce so we avoid
-            // per-frame SetWindowRgn + WM_ERASEBKGND + DwmSetWindowAttribute storms.
-            IntPtr overflowRegion = DockNative.CreateRectRgn(frame.Left, Math.Max(0, offsetY), frame.Right, frame.Top + 2);
+            // Cover the overflow strip through the top rounded-corner tangent once for the duration
+            // of the bounce so edge icons aren't corner-clipped and we avoid per-frame SetWindowRgn storms.
+            int overflowBottom = Math.Min(frame.Bottom, frame.Top + diameter / 2 + 1);
+            IntPtr overflowRegion = DockNative.CreateRectRgn(frame.Left, Math.Max(0, offsetY), frame.Right, overflowBottom);
             if (overflowRegion != IntPtr.Zero)
             {
                 DockNative.CombineRgn(region, region, overflowRegion, 2);

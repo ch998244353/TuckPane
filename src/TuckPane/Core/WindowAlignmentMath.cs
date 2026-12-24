@@ -40,6 +40,30 @@ internal readonly record struct WindowAlignmentInsets(int Left, int Top, int Rig
         window.Right - frame.Right,
         window.Bottom - frame.Bottom);
 
+    internal static bool TryFrom(
+        NativeMethods.RECT window,
+        NativeMethods.RECT frame,
+        out WindowAlignmentInsets insets)
+    {
+        if (window.Width <= 0 || window.Height <= 0 || frame.Width <= 0 || frame.Height <= 0)
+        {
+            insets = default;
+            return false;
+        }
+        int left = frame.Left - window.Left;
+        int top = frame.Top - window.Top;
+        int right = window.Right - frame.Right;
+        int bottom = window.Bottom - frame.Bottom;
+        if (left < 0 || top < 0 || right < 0 || bottom < 0 ||
+            left + right >= window.Width || top + bottom >= window.Height)
+        {
+            insets = default;
+            return false;
+        }
+        insets = new(left, top, right, bottom);
+        return true;
+    }
+
     internal NativeMethods.RECT ToFrame(NativeMethods.RECT window) => new()
     {
         Left = window.Left + Left,
@@ -64,6 +88,21 @@ internal static partial class WindowAlignmentMath
 
     internal static int DipToPx(double dip, uint dpi) =>
         Math.Max(1, (int)Math.Round(dip * Math.Max(1, dpi) / 96d));
+
+    internal static WindowAlignmentInsets CalculateCompactInsets(
+        int compactWidthPx,
+        int compactHeightPx,
+        int thumbnailSizePx)
+    {
+        int safeWidth = Math.Max(1, compactWidthPx);
+        int safeHeight = Math.Max(1, compactHeightPx);
+        int thumbWidth = Math.Clamp(thumbnailSizePx, 1, safeWidth);
+        int thumbHeight = Math.Clamp(thumbnailSizePx, 1, safeHeight);
+        int left = (safeWidth - thumbWidth) / 2;
+        int right = safeWidth - left - thumbWidth;
+        int bottom = safeHeight - thumbHeight;
+        return new WindowAlignmentInsets(left, 0, right, bottom);
+    }
 
     internal static NativeMethods.RECT ClampFrame(
         NativeMethods.RECT window,

@@ -77,6 +77,14 @@ public sealed partial class MainWindow
         // Shell's rename verb needs a view host. Keep the application's inline
         // edit and command protection until editing completes.
         if (verb == "rename") { await BeginFileRenameAsync(host, item); return true; }
+        // ShellMenuSession tears down its short-lived STA/COM apartment as soon as
+        // InvokeCommand returns, interrupting asynchronous Shell property sheet init.
+        // Route Properties through the long-lived ShellLaunchService STA for every file type.
+        if (verb == "properties")
+        {
+            await _host.ShellLauncher.PropertiesAsync(item.FullPath).WaitAsync(_windowLifetime.Token);
+            return true;
+        }
         if (!selection.IsFallback && !IsDocumentItem(item)) return false;
         switch (verb)
         {
@@ -84,12 +92,11 @@ public sealed partial class MainWindow
             case "copy": await CopyFileItemAsync(item); return true;
             case "cut": await CutFileItemAsync(item); return true;
             case "delete": await DeleteFileItemAsync(item); return true;
-            case "properties": await _host.ShellLauncher.PropertiesAsync(item.FullPath).WaitAsync(_windowLifetime.Token); return true;
             default:
                 // An opaque extension can move/delete a portable document.
                 // Save and detach its editor before handing the path to it, so
                 // delayed autosave cannot recreate or overwrite the old path.
-                if (IsDocumentItem(item) && verb != "properties")
+                if (IsDocumentItem(item))
                 {
                     if (!await _host.FlushPortableWindowAsync(item.FullPath))
                         throw new IOException(AppStrings.Get(item.Kind == WidgetItemKind.PortableTodo ? "TodoDragSaveFailed" : "NoteDragSaveFailed"));

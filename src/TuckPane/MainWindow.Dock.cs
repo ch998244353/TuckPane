@@ -65,6 +65,7 @@ public sealed partial class MainWindow
         ApplyDockLayout();
         ApplyTheme();
         RefreshPerformanceSettings();
+        FlushPendingDisplayTopologyRefresh();
         StartWatcher();
         await RefreshCatalogAsync(notifyUnsupported: true, refreshIcons: true);
         if (!ReferenceEquals(savedCenter, _definition.DockCenter) || _dockMonitorIdentityBackfilled)
@@ -84,6 +85,7 @@ public sealed partial class MainWindow
             _dockGeometry = DockLayoutMath.Calculate(DockDisplayCount, _definition.DockIconSizeDip,
                 _definition.DockOrientation, _definition.DockSpacingFactor);
             DisplayInfo display = DisplayPlacementService.ResolveDisplay(_definition.DockCenter, out bool isFallback);
+            _positionOnFallbackDisplay = isFallback;
             WidgetPosition effectiveCenter;
             if (_definition.DockCenter is null || !DisplayPlacementService.HasSavedLocation(_definition.DockCenter))
             {
@@ -199,6 +201,7 @@ public sealed partial class MainWindow
             ShowMessage(AppStrings.Get("SaveConfigurationError"), InfoBarSeverity.Warning);
         }
         ApplyDockLayout();
+        RefreshPerformanceSettings();
     }
 
     private Border? DockItemAtPoint(Point point)

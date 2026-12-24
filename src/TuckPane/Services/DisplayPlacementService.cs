@@ -868,9 +868,8 @@ internal static class DisplayPlacementService
     private static string GetMonitorHardwareId(string? deviceName)
     {
         if (string.IsNullOrWhiteSpace(deviceName)) return string.Empty;
-        string? fallbackId = null;
         int cb = System.Runtime.InteropServices.Marshal.SizeOf<NativeMethods.DISPLAY_DEVICE>();
-        for (uint index = 0; index < 8; index++)
+        for (uint index = 0; index < 64; index++)
         {
             var device = new NativeMethods.DISPLAY_DEVICE { cb = cb };
             if (!NativeMethods.EnumDisplayDevices(deviceName, index, ref device, NativeMethods.EDD_GET_DEVICE_INTERFACE_NAME))
@@ -882,9 +881,8 @@ internal static class DisplayPlacementService
             {
                 return device.DeviceID;
             }
-            fallbackId ??= device.DeviceID;
         }
-        return fallbackId ?? string.Empty;
+        return string.Empty;
     }
 
     internal static IntPtr MonitorAtCenter(NativeMethods.RECT bounds) =>

@@ -14,6 +14,7 @@ public sealed partial class MainWindow
         {
             StopCanvasResizeRendering();
             _canvasResize = null;
+            _canvasResizeCaptured = false;
             _resizeGesture.Invalidate();
             if (NativeMethods.GetCapture() == _hwnd) _ = NativeMethods.ReleaseCapture();
             ConfigureItemsLayout();
@@ -25,9 +26,11 @@ public sealed partial class MainWindow
         finally
         {
             _canvasResize = null;
+            _canvasResizeCaptured = false;
             CompleteUnifiedResize();
         }
         if (saveAsync) _ = SaveStateAsync();
+        QueueFlushPendingDisplayTopologyRefresh();
     }
 
     private bool ApplyCanvasResizeBounds(NativeMethods.RECT bounds, WindowAlignmentResult? alignment)

@@ -40,7 +40,12 @@ public static class Program
     private static int Run(string[] args)
     {
         AppLogger.Record(DiagnosticArea.Lifecycle, DiagnosticStage.Started);
-        InitialArguments = args;
+        if (StartupJobDetachment.TryRelaunchOutsideKillOnCloseJob(args, CreateInstanceKey()))
+        {
+            try { AppLogger.FlushAsync().Wait(TimeSpan.FromMilliseconds(300)); } catch { }
+            return 0;
+        }
+        InitialArguments = StartupJobPolicy.StripInternalArguments(args);
         AppActivationArguments activation = AppInstance.GetCurrent().GetActivatedEventArgs();
         AppInstance registered = AppInstance.FindOrRegisterForKey(CreateInstanceKey());
         if (!registered.IsCurrent)

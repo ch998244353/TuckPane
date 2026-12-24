@@ -7,6 +7,18 @@ using Windows.Storage;
 using System.Text.Json;
 using System.Xml.Linq;
 
+if (args is ["--issue-18-19", ..])
+{
+    Issue18And19Checks.Run(args.Length > 1 ? args[1] : null);
+    return;
+}
+
+if (args is ["--release-438", ..])
+{
+    Release438Checks.Run(args.Length > 1 ? args[1] : null);
+    return;
+}
+
 if (args is ["--release-437", ..])
 {
     Release437Checks.Run(args.Length > 1 ? args[1] : null);
@@ -189,6 +201,12 @@ if (args.Length > 0 && args[0] == "--settings-compact-followup")
 if (args is ["--sep11-fixes", string sep11Area])
 {
     Sep11FixChecks.Run(sep11Area);
+    return;
+}
+
+if (args is ["--canvas-resize-tracking"])
+{
+    CanvasResizeTrackingChecks.Run();
     return;
 }
 

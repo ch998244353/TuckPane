@@ -1,3 +1,5 @@
+using TuckPane.Core;
+
 namespace TuckPane.Services;
 
 public sealed class DesktopLayerService : IDisposable
@@ -60,21 +62,129 @@ public sealed class DesktopLayerService : IDisposable
 
         uint flags = NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE |
             NativeMethods.SWP_NOOWNERZORDER;
-        if (!ownerChanged)
-        {
-            if (!showWindow) return;
-            flags |= NativeMethods.SWP_NOZORDER;
-        }
         if (showWindow) flags |= NativeMethods.SWP_SHOWWINDOW;
+        PlaceCompactAboveDesktopHost(showWindow, flags);
+    }
+
+    private void PlaceCompactAboveDesktopHost(bool showWindow, uint flags)
+    {
+        bool isTopmost = IsTopmostWindow(_window);
+        IntPtr desktopHost = ResolveDesktopHostWindow(_desktopIconView);
+        if (desktopHost == IntPtr.Zero || !NativeMethods.IsWindow(desktopHost))
+        {
+            if (isTopmost)
+            {
+                _ = NativeMethods.SetWindowPos(
+                    _window,
+                    NativeMethods.HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE |
+                    NativeMethods.SWP_NOOWNERZORDER);
+            }
+            _ = NativeMethods.SetWindowPos(
+                _window,
+                NativeMethods.HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                flags);
+            return;
+        }
+
+        List<DesktopZOrderPeer> aboveDesktopHost = CollectWindowsAboveDesktopHost(desktopHost, _desktopIconView);
+        DesktopLayerRepairPlan plan = DesktopLayerZOrder.PlanCompactReattach(
+            _window,
+            isTopmost,
+            aboveDesktopHost,
+            showWindow);
+        ApplyCompactZOrderPlan(plan, flags);
+    }
+
+    private void ApplyCompactZOrderPlan(DesktopLayerRepairPlan plan, uint flags)
+    {
+        if (plan.Kind == DesktopLayerRepairKind.NoOp) return;
+        if (plan.Kind == DesktopLayerRepairKind.ShowOnly)
+        {
+            _ = NativeMethods.SetWindowPos(
+                _window,
+                IntPtr.Zero,
+                0,
+                0,
+                0,
+                0,
+                flags | NativeMethods.SWP_NOZORDER);
+            return;
+        }
+
+        if (plan.ClearTopmostFirst && !plan.UseNotopmostAnchor)
+        {
+            _ = NativeMethods.SetWindowPos(
+                _window,
+                NativeMethods.HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE |
+                NativeMethods.SWP_NOOWNERZORDER);
+        }
+
+        IntPtr insertAfter = plan.UseNotopmostAnchor ? NativeMethods.HWND_NOTOPMOST : plan.InsertAfter;
         _ = NativeMethods.SetWindowPos(
             _window,
-            NativeMethods.HWND_BOTTOM,
+            insertAfter,
             0,
             0,
             0,
             0,
             flags);
     }
+
+    private static IntPtr ResolveDesktopHostWindow(IntPtr desktopIconView)
+    {
+        if (desktopIconView == IntPtr.Zero || !NativeMethods.IsWindow(desktopIconView)) return IntPtr.Zero;
+        IntPtr root = NativeMethods.GetAncestor(desktopIconView, NativeMethods.GA_ROOT);
+        if (root != IntPtr.Zero && NativeMethods.IsWindow(root)) return root;
+        IntPtr host = desktopIconView;
+        for (int depth = 0; depth < 4 && host != IntPtr.Zero; depth++)
+        {
+            IntPtr parent = NativeMethods.GetParent(host);
+            if (parent == IntPtr.Zero) break;
+            host = parent;
+        }
+        return host;
+    }
+
+    private static List<DesktopZOrderPeer> CollectWindowsAboveDesktopHost(IntPtr desktopHost, IntPtr desktopIconView)
+    {
+        var peers = new List<DesktopZOrderPeer>(32);
+        IntPtr current = NativeMethods.GetWindow(desktopHost, NativeMethods.GW_HWNDPREV);
+        for (int steps = 0; current != IntPtr.Zero && steps < 512; steps++)
+        {
+            IntPtr owner = NativeMethods.GetWindowLongPtr(current, NativeMethods.GWLP_HWNDPARENT);
+            bool isDesktopPeer = owner != IntPtr.Zero && (owner == desktopIconView || owner == desktopHost);
+            bool isVisible = NativeMethods.IsWindowVisible(current);
+            bool isCloaked = isVisible &&
+                NativeMethods.DwmGetWindowAttribute(current, NativeMethods.DWMWA_CLOAKED, out int cloaked, sizeof(int)) >= 0 &&
+                cloaked != 0;
+            bool isTopmost = IsTopmostWindow(current);
+            peers.Add(new DesktopZOrderPeer(current, isVisible, isCloaked, isTopmost, isDesktopPeer));
+            if (isVisible && !isCloaked && !isDesktopPeer)
+            {
+                // First visible normal/topmost application window above the desktop band.
+                break;
+            }
+            current = NativeMethods.GetWindow(current, NativeMethods.GW_HWNDPREV);
+        }
+        return peers;
+    }
+
+    private static bool IsTopmostWindow(IntPtr window) =>
+        (NativeMethods.GetWindowLongPtr(window, NativeMethods.GWL_EXSTYLE).ToInt64() & NativeMethods.WS_EX_TOPMOST) != 0;
 
     public void SetExpanded(bool expanded, bool stayTopmost = false, bool showWindow = false)
     {
@@ -100,14 +210,29 @@ public sealed class DesktopLayerService : IDisposable
     public void BringAboveDesktopPeers()
     {
         Reattach(showWindow: true);
-        _ = NativeMethods.SetWindowPos(
+        if (_expanded)
+        {
+            _ = NativeMethods.SetWindowPos(
+                _window,
+                _stayTopmost ? NativeMethods.HWND_TOPMOST : NativeMethods.HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+            return;
+        }
+
+        IntPtr desktopHost = ResolveDesktopHostWindow(_desktopIconView);
+        if (desktopHost == IntPtr.Zero || !NativeMethods.IsWindow(desktopHost)) return;
+        List<DesktopZOrderPeer> aboveDesktopHost = CollectWindowsAboveDesktopHost(desktopHost, _desktopIconView);
+        DesktopLayerRepairPlan plan = DesktopLayerZOrder.PlanBringAboveDesktopPeers(
             _window,
-            NativeMethods.HWND_TOP,
-            0,
-            0,
-            0,
-            0,
-            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+            IsTopmostWindow(_window),
+            aboveDesktopHost);
+        uint flags = NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE |
+            NativeMethods.SWP_SHOWWINDOW | NativeMethods.SWP_NOOWNERZORDER;
+        ApplyCompactZOrderPlan(plan, flags);
     }
 
     public void SetTransientOwner(IntPtr owner)

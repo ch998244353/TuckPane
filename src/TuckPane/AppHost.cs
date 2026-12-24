@@ -1292,7 +1292,7 @@ public sealed partial class AppHost : IDisposable
         DisplayInfo display = DisplayPlacementService.ForBounds(currentBounds);
         double compactScale = organizer.CompactScale;
         DesktopGridSnapshot snapshot = await _desktopGrid.ReadSnapshotAsync(display);
-        if (!snapshot.ExplorerPositionsAvailable && snapshot.DesktopIconCenters.Count == 0)
+        if (!snapshot.HasExplorerIconPositionsReady && DisplayPlacementService.HasSavedLocation(organizer.Position))
         {
             return null;
         }
@@ -1316,9 +1316,10 @@ public sealed partial class AppHost : IDisposable
     internal DesktopGridPlacement? FindCurrentPositionedPlacement(Guid organizerId, NativeMethods.RECT currentBounds)
     {
         DisplayInfo display = DisplayPlacementService.ForBounds(currentBounds);
-        double compactScale = State.Organizers.First(item => item.Id == organizerId).CompactScale;
+        OrganizerDefinition organizer = State.Organizers.First(item => item.Id == organizerId);
+        double compactScale = organizer.CompactScale;
         DesktopGridSnapshot snapshot = ReadGridSnapshot(display);
-        if (!snapshot.ExplorerPositionsAvailable && snapshot.DesktopIconCenters.Count == 0)
+        if (!snapshot.HasExplorerIconPositionsReady && DisplayPlacementService.HasSavedLocation(organizer.Position))
         {
             return null;
         }
@@ -2157,7 +2158,7 @@ public sealed partial class AppHost : IDisposable
                 changed = true;
             }
             DesktopGridSnapshot snapshot = ReadGridSnapshot(display);
-            if (!snapshot.ExplorerPositionsAvailable && snapshot.DesktopIconCenters.Count == 0 &&
+            if (!snapshot.HasExplorerIconPositionsReady &&
                 DisplayPlacementService.HasSavedLocation(organizer.Position))
             {
                 // Early --startup before Explorer populates desktop icons: keep saved position intact.
@@ -2768,6 +2769,7 @@ public sealed partial class AppHost : IDisposable
             {
                 window.HandleTaskbarRecreated();
             }
+            QueueDisplayTopologyRefresh();
         });
     }
 

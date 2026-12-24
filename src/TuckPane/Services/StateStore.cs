@@ -159,6 +159,11 @@ public sealed class StateStore
         // Wait only on the background-only _diskIoGate (never on UI-context-bound _saveGate continuations)
         // so WM_QUERYENDSESSION on the UI thread can never deadlock against queued async saves.
         bool acquired = _diskIoGate.Wait(lockTimeoutMs);
+        if (!acquired)
+        {
+            AppLogger.Error("Timed out waiting for state disk lock during immediate sync save; skipping unsynchronized overwrite.");
+            return;
+        }
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(_statePath)!);

@@ -166,6 +166,7 @@ public sealed partial class MainWindow : Window
     internal bool HasInitializedPlacementBounds { get; private set; }
     private bool _positionOnFallbackDisplay;
     private bool _expandedPositionOnFallbackDisplay;
+    private bool _pendingDisplayTopologyRefresh;
     private bool _dragRenderingSubscribed;
     private bool _dragClockBoosted;
     private CompositorClockBoostLease? _dragClockBoostLease;
@@ -183,9 +184,14 @@ public sealed partial class MainWindow : Window
     private bool _hasPendingWidgetDragCursor;
     private NativeMethods.POINT _pendingWidgetDragCursor;
     private CanvasResizeSession? _canvasResize;
+    private bool _canvasResizeCaptured;
+    private bool _canvasResizeRenderingSubscribed;
+    private CompositorClockBoostLease? _canvasResizeClockBoostLease;
     private bool _canvasResizeCommitQueued;
     private bool _hasPendingCanvasResizeCursor;
     private NativeMethods.POINT _pendingCanvasResizeCursor;
+    private bool _hasLastCanvasResizeCursor;
+    private NativeMethods.POINT _lastCanvasResizeCursor;
     private int _wheelDeltaRemainder;
     private SmoothScrollState _gridScrollState = SmoothScrollState.Empty;
     private SmoothScrollState _compactListScrollState = SmoothScrollState.Empty;
@@ -264,6 +270,7 @@ public sealed partial class MainWindow : Window
     private CancellationTokenSource? _shellPreparationCancellation;
     private long _catalogRefreshGeneration;
     private readonly RealizedItemRegistry<Border> _realizedItemHosts = new();
+    private readonly List<Border> _realizedHostScratch = [];
     private readonly HashSet<string> _itemDragIdentityWarnings = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Border, ItemMotionState> _itemMotionStates = new(ReferenceEqualityComparer.Instance);
     private int _itemElementsPrepared;
@@ -565,11 +572,14 @@ public sealed partial class MainWindow : Window
             ExpandedView.Visibility = Visibility.Collapsed;
             _stationReady = true;
             RefreshPerformanceSettings();
+            FlushPendingDisplayTopologyRefresh();
             if (!stationFallback && (correctedDisplay || stationScalesNormalized)) await SaveStateAsync();
             return;
         }
 
         if (!IsContained) await WaitForLoadedAsync();
+        if (_closing) return;
+        _desktopLayer = new DesktopLayerService(_hwnd, IntPtr.Zero);
         UpdateOrganizerName();
         ApplyCompactScale(repositionWindow: false);
 
@@ -597,23 +607,15 @@ public sealed partial class MainWindow : Window
              (savedPosition.XDip < 0 || savedPosition.YDip < 0 ||
               savedPosition.XDip * display.Scale + compactWidth > display.Work.Width ||
               savedPosition.YDip * display.Scale + compactHeight > display.Work.Height));
+        WindowAlignmentInsets? restoreInsets = restoreAlignmentFrame
+            ? CalculateCompactAlignmentInsets(compactWidth, compactHeight, display.Scale)
+            : null;
         _compactBounds = DisplayPlacementService.RestoreToDisplay(
             _definition.Position,
             display,
             compactWidth,
-            compactHeight);
-        ApplyBounds(_compactBounds, show: !IsContained);
-        if (!IsContained) WindowRoot.UpdateLayout();
-        if (restoreAlignmentFrame &&
-            TryGetCompactAlignmentInsets(_compactBounds, out WindowAlignmentInsets restoreInsets))
-        {
-            _compactBounds = DisplayPlacementService.RestoreToDisplay(
-                _definition.Position,
-                display,
-                compactWidth,
-                compactHeight,
-                restoreInsets);
-        }
+            compactHeight,
+            restoreInsets);
         HasInitializedPlacementBounds = true;
         if (!IsContained && !isFallback && _definition.PlacementMode == OrganizerPlacementMode.Positioned &&
             _host.FindCurrentPositionedPlacement(_definition.Id, _compactBounds) is { } positionedPlacement)
@@ -626,17 +628,15 @@ public sealed partial class MainWindow : Window
                 normalizedVisualScales = true;
             }
         }
-        ApplyBounds(_compactBounds, show: !IsContained);
-        if (normalizedVisualScales) await SaveStateAsync();
-
-        _desktopLayer = new DesktopLayerService(_hwnd, IntPtr.Zero);
         _runtimeVisible = !IsContained;
         ApplyBounds(_compactBounds, show: !IsContained);
+        if (normalizedVisualScales) await SaveStateAsync();
         if (!_uiSettings.AdvancedEffectsEnabled)
         {
             _host.NotifyTransparencyFallback();
         }
         RefreshPerformanceSettings();
+        FlushPendingDisplayTopologyRefresh();
         StartWatcher();
         await RefreshCatalogAsync(notifyUnsupported: true, refreshIcons: true);
         if (!IsContained) WindowRoot.Focus(FocusState.Programmatic);
@@ -1607,7 +1607,7 @@ public sealed partial class MainWindow : Window
             {
                 organizerPreview.RequestToken = null;
                 if (IsDocumentItem(item)) image.Source = GetDocumentIcon(item);
-                else if (loadIcon && (itemChanged || image.Source is null)) _ = LoadIconAsync(image, item.FullPath, fallback, dockPresentation: IsDock);
+                else if (itemChanged || (loadIcon && image.Source is null)) _ = LoadIconAsync(image, item.FullPath, fallback, dockPresentation: IsDock);
             }
             bool iconLoadPending = IsIconLoadPending(image, iconKey);
             bool preserveKnownFailure = !loadIcon && !itemChanged && image.Source is null && !showOrganizerPreview;
@@ -1997,13 +1997,12 @@ public sealed partial class MainWindow : Window
                 GetExpandedCompositionVisual().Scale = Vector3.One;
                 ClearStationTransitionVisuals();
                 if ((IsPermanentlyExpanded || ShouldRememberExpandedPosition()) && rememberedPosition is not null &&
-                    TryGetLogicalWindowRect(out NativeMethods.RECT restoredWindow) &&
-                    TryGetVisibleAlignmentFrame(ExpandedPanel, out NativeMethods.RECT restoredFrame))
+                    TryGetLogicalWindowRect(out NativeMethods.RECT restoredWindow))
                 {
                     // Allow the title band outside the work area when the visible panel is aligned to its edge.
                     ApplyBounds(DisplayPlacementService.RestoreToDisplay(rememberedPosition, targetDisplay,
                         restoredWindow.Width, restoredWindow.Height,
-                        WindowAlignmentInsets.From(restoredWindow, restoredFrame)), show: _runtimeVisible);
+                        CalculateExpandedAlignmentInsets(targetDisplay.Scale)), show: _runtimeVisible);
                 }
                 ApplyOutsideClickSetting();
                 if (scrollToEnd) ScrollToEnd(animated: false);
@@ -2011,6 +2010,7 @@ public sealed partial class MainWindow : Window
                     WindowRoot.Focus(FocusState.Programmatic);
                 UpdateCanvasResizeEdgeWindows(show: true);
                 _host.RaiseActiveCompactOrganizerDrags(this);
+                QueueFlushPendingDisplayTopologyRefresh();
                 if (trace is not null) trace.Outcome = "completed";
             }
         }
@@ -2112,6 +2112,7 @@ public sealed partial class MainWindow : Window
                 _desktopLayer?.SetExpanded(false, showWindow: false);
                 RefreshPerformanceSettings();
                 _host.NotifyCollapsed(this);
+                QueueFlushPendingDisplayTopologyRefresh();
                 if (trace is not null) trace.Outcome = "completed";
             }
         }
@@ -2140,6 +2141,7 @@ public sealed partial class MainWindow : Window
         _desktopLayer?.SetExpanded(false, showWindow: false);
         RefreshPerformanceSettings();
         _host.NotifyCollapsed(this);
+        QueueFlushPendingDisplayTopologyRefresh();
     }
 
     private void CommitCompactHandoff(NativeMethods.RECT compactTarget)
@@ -2522,18 +2524,21 @@ public sealed partial class MainWindow : Window
             ReferenceEquals(e.OriginalSource, ExpandedNameText);
     }
 
-    private bool TryBeginCanvasResize(CanvasResizeEdge requestedEdge = CanvasResizeEdge.None)
+    private bool TryBeginCanvasResize(CanvasResizeEdge requestedEdge = CanvasResizeEdge.None, NativeMethods.POINT? pressCursor = null)
     {
         if (_organizerTitleEdit.IsBusy || _closing || _host.IsExitInProgress || _widgetGesture.IsCompleting || _resizeGesture.IsCompleting ||
             _shellDropFinalizing || _itemReorderProbeRunning) return false;
+        NativeMethods.POINT cursor;
         if (IsDock || _definition.PlacementMode == OrganizerPlacementMode.Station || !_expanded || _animating ||
             _canvasResize is not null || _shellDragActive || _itemReorderSession is not null ||
-            !NativeMethods.GetCursorPos(out NativeMethods.POINT cursor) ||
             !TryGetLogicalWindowRect(out NativeMethods.RECT bounds)) return false;
+        if (pressCursor is { } suppliedCursor) cursor = suppliedCursor;
+        else if (!NativeMethods.GetCursorPos(out cursor)) return false;
         CanvasResizeEdge edge = requestedEdge == CanvasResizeEdge.None
             ? GetCanvasResizeEdge(cursor)
             : requestedEdge;
         if (edge == CanvasResizeEdge.None) return false;
+        if (!_resizeGesture.TryStart()) return false;
 
         CommitUnifiedWheelEdit();
         _host.BeginUnifiedExpandedEdit(_definition);
@@ -2548,8 +2553,9 @@ public sealed partial class MainWindow : Window
         int panelHeightPx = Math.Max(1, bounds.Height - titleHeightPx);
         WindowAlignmentInsets? alignmentInsets = OrganizerInteractionMath.ShouldUseWindowAlignment(
                 _host.State.GlobalSettings.WindowAlignmentEnabled, true, _definition.PlacementMode, false, IsPermanentlyExpanded) &&
-            TryGetWindowAlignmentFrame(out NativeMethods.RECT alignmentFrame)
-                ? WindowAlignmentInsets.From(bounds, alignmentFrame) : null;
+            TryGetWindowAlignmentFrame(out NativeMethods.RECT alignmentFrame) &&
+            WindowAlignmentInsets.TryFrom(bounds, alignmentFrame, out WindowAlignmentInsets validResizeInsets)
+                ? validResizeInsets : null;
         NativeMethods.RECT work = alignmentInsets is WindowAlignmentInsets insets
             ? insets.ToWindow(display.Work)
             : DisplayPlacementService.GetExpandedWorkArea(display);
@@ -2567,10 +2573,11 @@ public sealed partial class MainWindow : Window
             ContentScale, compactList ? _definition.CompactListItemScale : _definition.ItemScale);
 
         _ = NativeMethods.SetCapture(_hwnd);
-        if (NativeMethods.GetCapture() != _hwnd) return false;
+        _canvasResizeCaptured = NativeMethods.GetCapture() == _hwnd;
         _dragCurrentBounds = bounds;
         _hasPendingCanvasResizeCursor = false;
-        if (!_resizeGesture.TryStart()) return false;
+        _lastCanvasResizeCursor = cursor;
+        _hasLastCanvasResizeCursor = true;
         if (_host.UsesUnifiedExpanded(_definition))
             _unifiedResizeCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         ClearWindowAlignment();
@@ -2589,8 +2596,19 @@ public sealed partial class MainWindow : Window
             work,
             alignmentInsets,
             display);
+        StartCanvasResizeRendering();
         ResetHoverWave();
         SetCanvasResizeCursor(edge);
+        if (CanvasResizeTracker.ShouldApplyLiveCursorAfterStart(
+                _canvasResizeProbeRunning,
+                NativeMethods.GetCursorPos(out NativeMethods.POINT liveCursor),
+                cursor.X,
+                cursor.Y,
+                liveCursor.X,
+                liveCursor.Y))
+        {
+            QueueCanvasResize(liveCursor);
+        }
         return true;
     }
 
@@ -2701,8 +2719,9 @@ public sealed partial class MainWindow : Window
         }
         else _ = NativeMethods.GetCursorPos(out _pressCursorPx);
         _ = TryGetLogicalWindowRect(out _pressWindowBounds);
-        _dragAlignmentInsets = TryGetWindowAlignmentFrame(out NativeMethods.RECT alignmentFrame)
-                ? WindowAlignmentInsets.From(_pressWindowBounds, alignmentFrame)
+        _dragAlignmentInsets = TryGetWindowAlignmentFrame(out NativeMethods.RECT alignmentFrame) &&
+            WindowAlignmentInsets.TryFrom(_pressWindowBounds, alignmentFrame, out WindowAlignmentInsets validDragInsets)
+                ? validDragInsets
                 : null;
         ClearWindowAlignment();
         _dragCurrentBounds = _pressWindowBounds;
@@ -2793,8 +2812,8 @@ public sealed partial class MainWindow : Window
 
     private async void ExpandedView_PointerCaptureLost(object sender, PointerRoutedEventArgs e)
     {
-        if (_canvasResize is not null && NativeMethods.GetCapture() != _hwnd)
-            await RunSafelyAsync(() => FinishCanvasResizeAsync(), "展开窗口缩放捕获丢失处理失败");
+        if (_canvasResize is not null && _canvasResizeCaptured && NativeMethods.GetCapture() != _hwnd)
+            await RunSafelyAsync(() => FinishCanvasResizeAsync(commitCurrentCursor: false), "展开窗口缩放捕获丢失处理失败");
         else if (_pressActive && _draggingExpanded && !_nativeMouseCapture)
             await RunSafelyAsync(() => FinishCompactPressAsync(allowOpen: false), "展开窗口拖动捕获丢失处理失败");
     }
@@ -2925,6 +2944,8 @@ public sealed partial class MainWindow : Window
     private void CommitCanvasResize(NativeMethods.POINT cursor)
     {
         if (_canvasResize is not { } session) return;
+        _lastCanvasResizeCursor = cursor;
+        _hasLastCanvasResizeCursor = true;
         ClearStationTransitionVisuals();
         if (session.CompactList)
         {
@@ -3008,19 +3029,32 @@ public sealed partial class MainWindow : Window
         UpdateCanvasResizeEdgeWindows(show: true);
     }
 
-    private void QueueCanvasResizeCompletion()
+    private void QueueCanvasResizeCompletion(NativeMethods.POINT? finalCursor = null, bool commitCurrentCursor = true)
     {
         long version = _resizeGesture.Version;
         _ = DispatcherQueue.TryEnqueue(() =>
         {
-            if (!_closing) _ = RunSafelyAsync(() => FinishCanvasResizeAsync(version: version), "缩放结束失败");
+            if (!_closing) _ = RunSafelyAsync(() => FinishCanvasResizeAsync(finalCursor, version, commitCurrentCursor), "缩放结束失败");
         });
     }
 
-    private Task FinishCanvasResizeAsync(NativeMethods.POINT? finalCursor = null, long? version = null) =>
-        _resizeGesture.CompleteAsync(version ?? _resizeGesture.Version, () => FinishCanvasResizeCoreAsync(finalCursor));
+    private async Task FinishCanvasResizeAsync(NativeMethods.POINT? finalCursor = null, long? version = null, bool commitCurrentCursor = true)
+    {
+        try
+        {
+            await _resizeGesture.CompleteAsync(version ?? _resizeGesture.Version, () => FinishCanvasResizeCoreAsync(finalCursor, commitCurrentCursor));
+        }
+        finally
+        {
+            if (!_closing)
+            {
+                RefreshPerformanceSettings();
+                QueueFlushPendingDisplayTopologyRefresh();
+            }
+        }
+    }
 
-    private async Task FinishCanvasResizeCoreAsync(NativeMethods.POINT? finalCursor)
+    private async Task FinishCanvasResizeCoreAsync(NativeMethods.POINT? finalCursor, bool commitCurrentCursor = true)
     {
         if (_canvasResize is null || _closing) return;
         try
@@ -3030,12 +3064,13 @@ public sealed partial class MainWindow : Window
             {
                 StopCanvasResizeRendering();
                 if (finalCursor is { } suppliedCursor) CommitCanvasResize(suppliedCursor);
-                else if (NativeMethods.GetCursorPos(out cursor)) CommitCanvasResize(cursor);
+                else if (commitCurrentCursor && NativeMethods.GetCursorPos(out cursor)) CommitCanvasResize(cursor);
             }
             finally
             {
                 // ReleaseCapture synchronously sends WM_CAPTURECHANGED. Retire the session first.
                 _canvasResize = null;
+                _canvasResizeCaptured = false;
                 ClearWindowAlignment();
                 if (NativeMethods.GetCapture() == _hwnd) _ = NativeMethods.ReleaseCapture();
                 RefreshPerformanceSettings();
@@ -3043,6 +3078,7 @@ public sealed partial class MainWindow : Window
             ConfigureItemsLayout();
             UpdateCompactPreviewItemScale();
             UpdateSurfaceClips();
+            UpdateCanvasResizeEdgeWindows(show: true);
             if (NativeMethods.GetCursorPos(out cursor)) SetCanvasResizeCursor(GetCanvasResizeEdge(cursor));
             _interactionSaveTimer.Stop();
             CaptureExpandedPosition(userInitiated: true);
@@ -3149,12 +3185,6 @@ public sealed partial class MainWindow : Window
         NativeMethods.POINT cursor = _pendingCanvasResizeCursor;
         _hasPendingCanvasResizeCursor = false;
         CommitCanvasResize(cursor);
-    }
-
-    private void StopCanvasResizeRendering()
-    {
-        _canvasResizeCommitQueued = false;
-        _hasPendingCanvasResizeCursor = false;
     }
 
     private static CanvasResizeEdge GetCanvasResizeEdge(Point point, double width, double height)
@@ -3300,7 +3330,7 @@ public sealed partial class MainWindow : Window
         {
             DragMessageRelay.Complete(ref _itemDragOleMouseMovePending);
         }
-        if (TryHandleCanvasResizeWindowMessage(hWnd, message, wParam, out IntPtr resizeResult)) return resizeResult;
+        if (TryHandleCanvasResizeWindowMessage(hWnd, message, wParam, lParam, out IntPtr resizeResult)) return resizeResult;
         if (message == NativeMethods.WM_APP_START_ITEM_EXTERNAL_DRAG &&
             _itemReorderSession is { IsActive: true, NativeDragStarted: false } externalSession &&
             externalSession.SourceIndex >= 0 && externalSession.SourceIndex < _items.Count &&
@@ -3345,13 +3375,13 @@ public sealed partial class MainWindow : Window
 
     private IntPtr CanvasResizeWindowProc(IntPtr hWnd, uint message, UIntPtr wParam, IntPtr lParam)
     {
-        if (TryHandleCanvasResizeWindowMessage(hWnd, message, wParam, out IntPtr result)) return result;
+        if (TryHandleCanvasResizeWindowMessage(hWnd, message, wParam, lParam, out IntPtr result)) return result;
         return _canvasResizeOriginalWindowProcs.TryGetValue(hWnd, out IntPtr previous)
             ? NativeMethods.CallWindowProc(previous, hWnd, message, wParam, lParam)
             : IntPtr.Zero;
     }
 
-    private bool TryHandleCanvasResizeWindowMessage(IntPtr hWnd, uint message, UIntPtr wParam, out IntPtr result)
+    private bool TryHandleCanvasResizeWindowMessage(IntPtr hWnd, uint message, UIntPtr wParam, IntPtr lParam, out IntPtr result)
     {
         result = IntPtr.Zero;
         if (message == NativeMethods.WM_NCHITTEST && NativeMethods.GetCursorPos(out NativeMethods.POINT hitCursor))
@@ -3378,29 +3408,49 @@ public sealed partial class MainWindow : Window
                 return true;
             }
         }
-        if (message == NativeMethods.WM_NCLBUTTONDOWN)
+        if (message is NativeMethods.WM_NCLBUTTONDOWN or NativeMethods.WM_NCLBUTTONDBLCLK)
         {
             CanvasResizeEdge edge = GetCanvasResizeEdgeFromHitTest(unchecked((int)wParam.ToUInt64()));
-            if (edge != CanvasResizeEdge.None && TryBeginCanvasResize(edge)) return true;
+            NativeMethods.POINT? pressCursor = TryGetMouseMessageScreenPoint(hWnd, lParam, screenCoordinates: true, out NativeMethods.POINT ncPoint)
+                ? ncPoint
+                : null;
+            if (edge != CanvasResizeEdge.None && TryBeginCanvasResize(edge, pressCursor)) return true;
         }
-        if (message == NativeMethods.WM_LBUTTONDOWN && NativeMethods.GetCursorPos(out NativeMethods.POINT pressCursor))
+        if (message is NativeMethods.WM_LBUTTONDOWN or NativeMethods.WM_LBUTTONDBLCLK &&
+            TryGetMouseMessageScreenPoint(hWnd, lParam, screenCoordinates: false, out NativeMethods.POINT pressPoint))
         {
-            CanvasResizeEdge edge = GetCanvasResizeEdge(pressCursor);
-            if (edge != CanvasResizeEdge.None && TryBeginCanvasResize(edge)) return true;
+            CanvasResizeEdge edge = GetCanvasResizeEdge(pressPoint);
+            if (edge != CanvasResizeEdge.None && TryBeginCanvasResize(edge, pressPoint)) return true;
         }
         if (_canvasResize is not null && message == NativeMethods.WM_MOUSEMOVE &&
             NativeMethods.GetCursorPos(out NativeMethods.POINT resizeCursor))
         {
             if (!_canvasResizeProbeRunning)
             {
-                if ((wParam.ToUInt64() & NativeMethods.MK_LBUTTON) == 0) QueueCanvasResizeCompletion();
+                if ((wParam.ToUInt64() & NativeMethods.MK_LBUTTON) == 0)
+                {
+                    StopCanvasResizeRendering();
+                    QueueCanvasResizeCompletion(commitCurrentCursor: false);
+                }
                 else QueueCanvasResize(resizeCursor);
             }
             return true;
         }
-        if (_canvasResize is not null && message is NativeMethods.WM_LBUTTONUP or NativeMethods.WM_NCLBUTTONUP or NativeMethods.WM_CAPTURECHANGED)
+        if (_canvasResize is not null && message is NativeMethods.WM_LBUTTONUP or NativeMethods.WM_NCLBUTTONUP)
         {
-            QueueCanvasResizeCompletion();
+            NativeMethods.POINT? releaseCursor = TryGetMouseMessageScreenPoint(
+                hWnd, lParam, screenCoordinates: message == NativeMethods.WM_NCLBUTTONUP, out NativeMethods.POINT releasePoint)
+                ? releasePoint
+                : null;
+            StopCanvasResizeRendering();
+            QueueCanvasResizeCompletion(finalCursor: releaseCursor, commitCurrentCursor: true);
+            return true;
+        }
+        if (CanvasResizeTracker.ShouldCompleteOnCaptureChanged(_canvasResize is not null, _canvasResizeCaptured) &&
+            message == NativeMethods.WM_CAPTURECHANGED)
+        {
+            StopCanvasResizeRendering();
+            QueueCanvasResizeCompletion(commitCurrentCursor: false);
             return true;
         }
         return false;
@@ -3622,16 +3672,29 @@ public sealed partial class MainWindow : Window
         });
     }
 
-    private Task FinishCompactPressAsync(bool allowOpen, long? version = null) =>
-        _widgetGesture.CompleteAsync(version ?? _widgetGesture.Version, async () =>
+    private async Task FinishCompactPressAsync(bool allowOpen, long? version = null)
+    {
+        try
         {
-            try { await FinishCompactPressCoreAsync(allowOpen); }
-            finally
+            await _widgetGesture.CompleteAsync(version ?? _widgetGesture.Version, async () =>
             {
-                _host.EndOrganizerDragHover(this);
-                if (!_closing && (_pressActive || _nativeMouseCapture)) ResetCompactPress();
+                try { await FinishCompactPressCoreAsync(allowOpen); }
+                finally
+                {
+                    _host.EndOrganizerDragHover(this);
+                    if (!_closing && (_pressActive || _nativeMouseCapture)) ResetCompactPress();
+                }
+            });
+        }
+        finally
+        {
+            if (!_closing)
+            {
+                RefreshPerformanceSettings();
+                QueueFlushPendingDisplayTopologyRefresh();
             }
-        });
+        }
+    }
 
     private async Task FinishCompactPressCoreAsync(bool allowOpen)
     {
@@ -3788,6 +3851,7 @@ public sealed partial class MainWindow : Window
         _pressStartedAt = 0;
         _hasLastDragCursor = false;
         RefreshPerformanceSettings();
+        QueueFlushPendingDisplayTopologyRefresh();
     }
 
     private void ClearWindowAlignment()
@@ -3796,17 +3860,29 @@ public sealed partial class MainWindow : Window
         _windowAlignmentGuide?.Hide();
     }
 
-    private bool TryGetCompactAlignmentInsets(
-        NativeMethods.RECT windowBounds,
-        out WindowAlignmentInsets insets)
+    private WindowAlignmentInsets CalculateCompactAlignmentInsets(
+        int compactWidthPx,
+        int compactHeightPx,
+        double displayScale) =>
+        WindowAlignmentMath.CalculateCompactInsets(
+            compactWidthPx,
+            compactHeightPx,
+            DipToPx(39 * _appliedCompactScale, displayScale));
+
+    private WindowAlignmentInsets CalculateExpandedAlignmentInsets(double displayScale) =>
+        new(0, GetExpandedTitleBandPx(displayScale), 0, 0);
+
+    private void FlushPendingDisplayTopologyRefresh()
     {
-        if (TryGetCompactAlignmentFrame(out NativeMethods.RECT frame))
-        {
-            insets = WindowAlignmentInsets.From(windowBounds, frame);
-            return true;
-        }
-        insets = default;
-        return false;
+        if (!_pendingDisplayTopologyRefresh || _closing) return;
+        _pendingDisplayTopologyRefresh = false;
+        HandleDisplayTopologyChanged();
+    }
+
+    private void QueueFlushPendingDisplayTopologyRefresh()
+    {
+        if (!_pendingDisplayTopologyRefresh || _closing) return;
+        _ = DispatcherQueue.TryEnqueue(FlushPendingDisplayTopologyRefresh);
     }
 
     private bool TryGetCompactAlignmentFrame(out NativeMethods.RECT bounds) =>
@@ -4399,8 +4475,13 @@ public sealed partial class MainWindow : Window
         if (session.IsActive && !session.IsNativeDragging)
         {
             e.Handled = true;
-            if (!IsCompactList && _itemDragHost is { } host)
-                UpdateOrganizerDragTarget(session, e.GetCurrentPoint(ItemsRepeater).Position, host.Width, host.Height);
+            if (_itemDragHost is { } host)
+            {
+                Point releasePoint = _itemDragPointerType == PointerDeviceType.Mouse && TryGetMousePointerContent(out Point mousePointer)
+                    ? mousePointer
+                    : e.GetCurrentPoint(ItemsRepeater).Position;
+                UpdateOrganizerDragTarget(session, releasePoint, host.Width, host.Height);
+            }
             await CommitItemReorderAsync(session);
         }
         else if (!session.IsNativeDragging)
@@ -4460,19 +4541,11 @@ public sealed partial class MainWindow : Window
     {
         if (_itemReorderSession is not { IsActive: true } session || _itemDragHost is null) return;
         _compactClicks.Reset();
-        if (_itemCapturedPointer is { } pointer && _itemPointerCaptureOwner is { } previousOwner &&
-            !ReferenceEquals(previousOwner, _itemDragHost))
-        {
-            // Set the new owner before transfer: the old proxy's capture-lost event
-            // must not cancel the drag that is taking over from the press.
-            _itemPointerCaptureOwner = _itemDragHost;
-            previousOwner.ReleasePointerCaptures();
-            if (!_itemDragHost.CapturePointer(pointer))
-            {
-                CancelItemReorder();
-                return;
-            }
-        }
+        // Keep pointer capture on the element that received PointerPressed (the hover
+        // proxy in Dock/CompactList or _itemDragHost in icon mode): releasing proxy capture
+        // during PointerMoved and re-capturing on _itemDragHost fails in WinUI 3 and cancels
+        // the drag. HideHoverProxy keeps the active capture proxy hit-testable (at Opacity 0)
+        // until StopItemDragInput releases capture.
         ResetHoverWave();
         BeginNoteDragPreparation(session);
         StopSmoothScrollRendering();
@@ -4826,10 +4899,12 @@ public sealed partial class MainWindow : Window
 
     private void ApplyAllProvisionalItemVisuals(bool animate)
     {
-        foreach (Border host in _itemMotionStates.Keys)
+        _realizedItemHosts.CopyHostsTo(_realizedHostScratch);
+        foreach (Border host in _realizedHostScratch)
         {
             if (TryGetRealizedItemIndex(host, out int index)) ApplyProvisionalItemVisual(host, index, animate);
         }
+        _realizedHostScratch.Clear();
     }
 
     private bool TryGetRealizedItemIndex(Border host, out int index)
@@ -4926,10 +5001,12 @@ public sealed partial class MainWindow : Window
         if (_itemReorderSession is not { } session || _gapTransitionFrom is not { } from || _gapTransitionTo is not { } to) return;
         int columns = GetItemLayoutColumnCount();
         double gap = GetItemLayoutGapDip();
-        foreach ((Border host, ItemMotionState motion) in _itemMotionStates)
+        _realizedItemHosts.CopyHostsTo(_realizedHostScratch);
+        foreach (Border host in _realizedHostScratch)
         {
             if (!TryGetRealizedItemIndex(host, out int index) ||
                 index == session.SourceIndex || index >= from.Length || index >= to.Length) continue;
+            ItemMotionState motion = GetItemMotion(host);
             Vector2 value = GridGapTransitionMath.GetTranslation(
                 index,
                 from[index],
@@ -4949,6 +5026,7 @@ public sealed partial class MainWindow : Window
             motion.ScaleTarget = Vector3.One;
             motion.ScaleVelocity = Vector3.Zero;
         }
+        _realizedHostScratch.Clear();
     }
 
     private ItemMotionState GetItemMotion(Border host)
@@ -5173,6 +5251,10 @@ public sealed partial class MainWindow : Window
                         destination.Child = originalContent[original];
                         RegisterHoverItem(destination);
                     }
+                    // Rotating Child subtrees changes which Image/Fallback/TextBlock each Border
+                    // owns. Evict stale ItemParts so subsequent PrepareItemElement calls resolve
+                    // the moved controls instead of clearing another slot's icon.
+                    foreach (int slot in affectedSlots) _itemParts.Remove(realizedSlots[slot]!);
                 }
                 foreach (Border? host in realizedSlots)
                 {
@@ -5846,8 +5928,7 @@ public sealed partial class MainWindow : Window
                     }
                 }
                 host.DragStarting -= PopulateDragData;
-                host.ReleasePointerCaptures();
-                _ = NativeMethods.ReleaseCapture();
+                ReleaseItemPointerCapture(host);
                 if (!visualStateFinished) FinishShellDragVisualState(session);
                 _shellDropFinalizing = false;
                 _internalOleDropAccepted = false;
@@ -5861,8 +5942,7 @@ public sealed partial class MainWindow : Window
             {
                 AppLogger.Error("WinUI 文件拖出清理失败。", cleanupError);
                 host.DragStarting -= PopulateDragData;
-                host.ReleasePointerCaptures();
-                _ = NativeMethods.ReleaseCapture();
+                ReleaseItemPointerCapture(host);
                 if (!visualStateFinished) TryFinishShellDragVisualState(session);
                 _shellDropFinalizing = false;
                 _internalOleDropAccepted = false;
@@ -5908,14 +5988,27 @@ public sealed partial class MainWindow : Window
         _itemDragLastPointerPoint = null;
         if (releasePointerCapture)
         {
-            UIElement? captureOwner = _itemPointerCaptureOwner;
-            _itemPointerCaptureOwner = null;
-            _itemCapturedPointer = null;
-            captureOwner?.ReleasePointerCaptures();
-            if (!ReferenceEquals(captureOwner, _itemDragHost)) _itemDragHost?.ReleasePointerCaptures();
-            // OLE drag/drop cannot take over while the XAML island still owns capture.
-            _ = NativeMethods.ReleaseCapture();
+            ReleaseItemPointerCapture(_itemDragHost);
         }
+    }
+
+    private void ReleaseItemPointerCapture(Border? fallbackHost)
+    {
+        UIElement? captureOwner = _itemPointerCaptureOwner;
+        _itemPointerCaptureOwner = null;
+        _itemCapturedPointer = null;
+        captureOwner?.ReleasePointerCaptures();
+        if (captureOwner is Border captureBorder && !ReferenceEquals(captureBorder, fallbackHost) &&
+            !IsPresentedHoverProxy(captureBorder))
+        {
+            captureBorder.IsHitTestVisible = false;
+        }
+        if (fallbackHost is not null && !ReferenceEquals(captureOwner, fallbackHost))
+        {
+            fallbackHost.ReleasePointerCaptures();
+        }
+        // OLE drag/drop cannot take over while the XAML island still owns capture.
+        _ = NativeMethods.ReleaseCapture();
     }
 
     private void ResetItemDragVisuals(bool preserveHover = false)
@@ -6247,7 +6340,8 @@ public sealed partial class MainWindow : Window
         bool visible = _definition.PlacementMode == OrganizerPlacementMode.Station
             ? _stationVisible && _stationReady
             : _runtimeVisible || IsContained && _expanded;
-        bool interactionDragActive = _pressActive || _widgetDragging || _itemReorderSession is not null || _shellDragActive;
+        bool interactionDragActive = _pressActive || _widgetDragging || _widgetGesture.IsCompleting ||
+            _resizeGesture.IsCompleting || _itemReorderSession is not null || _shellDragActive;
         bool pollPointer = !_closing && !StaysExpanded && !_changingExpansionMode && !interactionDragActive && OrganizerInteractionMath.ShouldPollPointer(
             _definition.PlacementMode,
             visible,
@@ -6263,8 +6357,10 @@ public sealed partial class MainWindow : Window
             ResetStationPointerDelay();
         }
 
-        bool repairDesktop = !_closing && !interactionDragActive && !IsDock && !_expanded && !IsPermanentlyExpanded &&
-            _definition.PlacementMode != OrganizerPlacementMode.Station && _desktopLayer is not null && !IsContained && _runtimeVisible;
+        bool repairDesktop = !_closing && !interactionDragActive && !IsContained && _runtimeVisible && _desktopLayer is not null &&
+            (IsDock
+                ? _positionOnFallbackDisplay
+                : !_expanded && !IsPermanentlyExpanded && _definition.PlacementMode != OrganizerPlacementMode.Station);
         SetTimerRunning(_desktopRepairTimer, repairDesktop);
 
         TimeSpan iconTransitionDuration = UseCustomAnimations ? TimeSpan.FromMilliseconds(120) : TimeSpan.Zero;
@@ -7233,13 +7329,20 @@ public sealed partial class MainWindow : Window
 
     internal void HandleDisplayTopologyChanged()
     {
-        if (_closing || _hwnd == IntPtr.Zero || _pressActive || _widgetDragging || _animating ||
+        if (_closing || _hwnd == IntPtr.Zero) return;
+        if (_pressActive || _widgetDragging || _animating ||
             !HasInitializedPlacementBounds || _widgetGesture.IsCompleting || _resizeGesture.IsCompleting ||
-            _canvasResize is not null) return;
+            _canvasResize is not null)
+        {
+            _pendingDisplayTopologyRefresh = true;
+            return;
+        }
+        _pendingDisplayTopologyRefresh = false;
         if (IsDock)
         {
             _dockRegionKey = null;
             ApplyDockLayout();
+            RefreshPerformanceSettings();
             return;
         }
         if (_definition.PlacementMode == OrganizerPlacementMode.Station)
@@ -7261,23 +7364,21 @@ public sealed partial class MainWindow : Window
         _positionOnFallbackDisplay = isFallback;
         int compactWidth = DipToPx(GetCompactWidthDip(), display.Scale);
         int compactHeight = DipToPx(GetCompactHeightDip(), display.Scale);
-        NativeMethods.RECT restoredCompact = DisplayPlacementService.RestoreToDisplay(
+        bool useCompactAlignment = _definition.PlacementMode == OrganizerPlacementMode.Floating &&
+            (_host.State.GlobalSettings.WindowAlignmentEnabled ||
+             _definition.Position is { } savedPosition &&
+             (savedPosition.XDip < 0 || savedPosition.YDip < 0 ||
+              savedPosition.XDip * display.Scale + compactWidth > display.Work.Width ||
+              savedPosition.YDip * display.Scale + compactHeight > display.Work.Height));
+        WindowAlignmentInsets? compactInsets = useCompactAlignment
+            ? CalculateCompactAlignmentInsets(compactWidth, compactHeight, display.Scale)
+            : null;
+        _compactBounds = DisplayPlacementService.RestoreToDisplay(
             _definition.Position,
             display,
             compactWidth,
-            compactHeight);
-        if (_definition.PlacementMode == OrganizerPlacementMode.Floating &&
-            _host.State.GlobalSettings.WindowAlignmentEnabled &&
-            TryGetCompactAlignmentInsets(restoredCompact, out WindowAlignmentInsets compactInsets))
-        {
-            restoredCompact = DisplayPlacementService.RestoreToDisplay(
-                _definition.Position,
-                display,
-                compactWidth,
-                compactHeight,
-                compactInsets);
-        }
-        _compactBounds = restoredCompact;
+            compactHeight,
+            compactInsets);
 
         if (!_expanded)
         {
@@ -7295,17 +7396,12 @@ public sealed partial class MainWindow : Window
             DisplayInfo expandedDisplay = DisplayPlacementService.ResolveDisplay(savedExpanded, out bool expandedFallback);
             _expandedPositionOnFallbackDisplay = expandedFallback;
             NativeMethods.RECT sizeReference = CalculateExpandedBounds(_compactBounds, expandedDisplay);
-            WindowAlignmentInsets? expandedInsets =
-                TryGetLogicalWindowRect(out NativeMethods.RECT currentExpanded) &&
-                TryGetVisibleAlignmentFrame(ExpandedPanel, out NativeMethods.RECT visibleFrame)
-                    ? WindowAlignmentInsets.From(currentExpanded, visibleFrame)
-                    : null;
             NativeMethods.RECT restoredExpanded = DisplayPlacementService.RestoreToDisplay(
                 savedExpanded,
                 expandedDisplay,
                 sizeReference.Width,
                 sizeReference.Height,
-                expandedInsets);
+                CalculateExpandedAlignmentInsets(expandedDisplay.Scale));
             ApplyBounds(restoredExpanded, show: true);
             UpdateSurfaceClips();
         }
@@ -7319,7 +7415,20 @@ public sealed partial class MainWindow : Window
 
     private void DesktopRepairTimer_Tick(Microsoft.UI.Dispatching.DispatcherQueueTimer sender, object args)
     {
-        if (!_expanded && !_animating && !_pressActive)
+        if (_closing || !_runtimeVisible || IsContained || _widgetGesture.IsCompleting || _resizeGesture.IsCompleting) return;
+        if (IsDock)
+        {
+            if (_positionOnFallbackDisplay && !_animating && !_pressActive && !_widgetDragging && _canvasResize is null)
+            {
+                _ = DisplayPlacementService.ResolveDisplay(_definition.DockCenter, out bool dockStillFallback);
+                if (!dockStillFallback)
+                {
+                    HandleDisplayTopologyChanged();
+                }
+            }
+            return;
+        }
+        if (!_expanded && !_animating && !_pressActive && !_widgetDragging && _canvasResize is null)
         {
             if (_definition.PlacementMode == OrganizerPlacementMode.Station)
             {
@@ -7331,20 +7440,17 @@ public sealed partial class MainWindow : Window
                 {
                     _compactBounds = anchor;
                 }
-                if (!isFallback)
-                {
-                    WidgetPosition position = DisplayPlacementService.Capture(anchor);
-                    if (!PositionsEqual(_definition.Position, position))
-                    {
-                        _definition.Position = position;
-                        _ = SaveStateAsync();
-                    }
-                }
                 if (NativeMethods.IsWindowVisible(_hwnd)) _appWindow?.Hide();
                 return;
             }
             if (_positionOnFallbackDisplay)
             {
+                _ = DisplayPlacementService.ResolveDisplay(_definition.Position, out bool stillFallback);
+                if (!stillFallback)
+                {
+                    HandleDisplayTopologyChanged();
+                    return;
+                }
                 // Preserve saved coordinates while the original physical monitor is offline.
                 _desktopLayer?.Reattach();
                 return;
@@ -7372,22 +7478,29 @@ public sealed partial class MainWindow : Window
                     _desktopLayer?.Reattach();
                     return;
                 }
+                int compactWidth = DipToPx(GetCompactWidthDip(), display.Scale);
+                int compactHeight = DipToPx(GetCompactHeightDip(), display.Scale);
                 NativeMethods.RECT work = display.Work;
                 bool hasVisibleEdgePosition = _compactBounds.Left < work.Left || _compactBounds.Top < work.Top ||
                     _compactBounds.Right > work.Right || _compactBounds.Bottom > work.Bottom;
-                WindowAlignmentInsets alignmentInsets = default;
                 bool clampAlignmentFrame = _definition.PlacementMode == OrganizerPlacementMode.Floating &&
-                    (_host.State.GlobalSettings.WindowAlignmentEnabled || hasVisibleEdgePosition) &&
-                    TryGetCompactAlignmentInsets(_compactBounds, out alignmentInsets);
-                NativeMethods.RECT corrected = clampAlignmentFrame
-                    ? WindowAlignmentMath.ClampFrame(_compactBounds, work, alignmentInsets)
-                    : DisplayPlacementService.Clamp(_compactBounds, work);
+                    (_host.State.GlobalSettings.WindowAlignmentEnabled || hasVisibleEdgePosition ||
+                     _definition.Position is { } savedPos &&
+                     (savedPos.XDip < 0 || savedPos.YDip < 0 ||
+                      savedPos.XDip * display.Scale + compactWidth > work.Width ||
+                      savedPos.YDip * display.Scale + compactHeight > work.Height));
+                WindowAlignmentInsets? alignmentInsets = clampAlignmentFrame
+                    ? CalculateCompactAlignmentInsets(compactWidth, compactHeight, display.Scale)
+                    : null;
+                NativeMethods.RECT corrected = DisplayPlacementService.HasSavedLocation(_definition.Position)
+                    ? DisplayPlacementService.RestoreToDisplay(_definition.Position, display, compactWidth, compactHeight, alignmentInsets)
+                    : alignmentInsets is WindowAlignmentInsets insets
+                        ? WindowAlignmentMath.ClampFrame(_compactBounds, work, insets)
+                        : DisplayPlacementService.Clamp(_compactBounds, work);
                 if (!RectsEqual(corrected, _compactBounds))
                 {
                     _compactBounds = corrected;
                     ApplyBounds(_compactBounds, show: true);
-                    _definition.Position = DisplayPlacementService.Capture(_compactBounds, _hwnd);
-                    _ = SaveStateAsync();
                 }
             }
             _desktopLayer?.Reattach();
@@ -7478,6 +7591,7 @@ public sealed partial class MainWindow : Window
         _pressActive = false;
         _nativeMouseCapture = false;
         _canvasResize = null;
+        _canvasResizeCaptured = false;
         _animating = false;
         try { CompleteUnifiedResize(); }
         catch (Exception ex) { AppLogger.Error("关闭时提交统一展开大小失败。", ex); }
@@ -7836,6 +7950,7 @@ public sealed partial class MainWindow : Window
             _transitionCancellation?.Cancel();
             _animating = false;
             _host.NotifyDockOpenStateChanged();
+            QueueFlushPendingDisplayTopologyRefresh();
         }
         if (visible)
         {
@@ -7853,12 +7968,9 @@ public sealed partial class MainWindow : Window
                     currentRect.Width > 0 && currentRect.Height > 0
                     ? currentRect
                     : CalculateExpandedBounds(_compactBounds, expandedDisplay);
-                WindowAlignmentInsets? expandedInsets =
-                    TryGetVisibleAlignmentFrame(ExpandedPanel, out NativeMethods.RECT visibleFrame)
-                        ? WindowAlignmentInsets.From(sizeRef, visibleFrame)
-                        : null;
                 ApplyBounds(DisplayPlacementService.RestoreToDisplay(
-                    rememberedExpanded, expandedDisplay, sizeRef.Width, sizeRef.Height, expandedInsets), show: true);
+                    rememberedExpanded, expandedDisplay, sizeRef.Width, sizeRef.Height,
+                    CalculateExpandedAlignmentInsets(expandedDisplay.Scale)), show: true);
             }
             else if (IsPermanentlyExpanded && _expanded && TryGetLogicalWindowRect(out NativeMethods.RECT current))
                 ApplyBounds(current, show: true);
@@ -8029,6 +8141,7 @@ public sealed partial class MainWindow : Window
             GetExpandedCompositionVisual().Scale = Vector3.One;
             ConfigureItemsLayout();
             UpdateSurfaceClips();
+            QueueFlushPendingDisplayTopologyRefresh();
         }
         else if (_expanded && (changes & (OrganizerVisualChange.ItemScale | OrganizerVisualChange.CompactListItemScale)) != 0)
         {
@@ -8117,14 +8230,14 @@ public sealed partial class MainWindow : Window
         DisplayInfo display = DisplayPlacementService.ForBounds(bounds);
         _positionedCompactWidthDip = bounds.Width / display.Scale;
         _positionedCompactHeightDip = bounds.Height / display.Scale;
-        ApplyCompactScale(repositionWindow: false, runtimeScale: runtimeScale);
+        ApplyCompactScale(repositionWindow: false, runtimeScale: runtimeScale, persistPosition: false);
         ShowCompactPlacement(bounds);
     }
 
     internal void MoveToFloatingPlacement(NativeMethods.RECT bounds)
     {
         _runtimeVisible = true;
-        ApplyCompactScale(repositionWindow: false);
+        ApplyCompactScale(repositionWindow: false, persistPosition: false);
         ShowCompactPlacement(bounds);
     }
 
@@ -8200,7 +8313,7 @@ public sealed partial class MainWindow : Window
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_NOOWNERZORDER);
     }
 
-    private void ApplyCompactScale(bool repositionWindow = true, double? runtimeScale = null)
+    private void ApplyCompactScale(bool repositionWindow = true, double? runtimeScale = null, bool persistPosition = true)
     {
         bool positioned = _definition.PlacementMode == OrganizerPlacementMode.Positioned;
         if (!positioned)
@@ -8252,18 +8365,24 @@ public sealed partial class MainWindow : Window
             _compactBounds.Top = iconCenterY - DipToPx(19.5 * scale, display.Scale);
             _compactBounds.Right = _compactBounds.Left + width;
             _compactBounds.Bottom = _compactBounds.Top + height;
-            _compactBounds = DisplayPlacementService.Clamp(_compactBounds, display.Work);
+            bool useCompactAlignment = _definition.PlacementMode == OrganizerPlacementMode.Floating &&
+                (_host.State.GlobalSettings.WindowAlignmentEnabled ||
+                 _compactBounds.Left < display.Work.Left || _compactBounds.Top < display.Work.Top ||
+                 _compactBounds.Right > display.Work.Right || _compactBounds.Bottom > display.Work.Bottom);
+            _compactBounds = useCompactAlignment
+                ? WindowAlignmentMath.ClampFrame(_compactBounds, display.Work, CalculateCompactAlignmentInsets(width, height, display.Scale))
+                : DisplayPlacementService.Clamp(_compactBounds, display.Work);
             if (repositionWindow && !IsContained)
             {
                 ApplyBounds(_compactBounds, show: true);
-                if (!_positionOnFallbackDisplay && !IsDock &&
-                    _definition.PlacementMode == OrganizerPlacementMode.Floating &&
-                    !RectsEqual(previousBounds, _compactBounds))
-                {
-                    _definition.Position = DisplayPlacementService.Capture(_compactBounds, _hwnd);
-                    _interactionSaveTimer.Stop();
-                    _interactionSaveTimer.Start();
-                }
+            }
+            if (persistPosition && !IsContained && !_positionOnFallbackDisplay && !IsDock &&
+                _definition.PlacementMode == OrganizerPlacementMode.Floating &&
+                !RectsEqual(previousBounds, _compactBounds))
+            {
+                _definition.Position = DisplayPlacementService.Capture(_compactBounds, _hwnd);
+                _interactionSaveTimer.Stop();
+                _interactionSaveTimer.Start();
             }
         }
         UpdateSurfaceClips();

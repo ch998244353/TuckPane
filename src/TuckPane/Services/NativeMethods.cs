@@ -28,6 +28,7 @@ internal static class NativeMethods
     internal const int GWL_EXSTYLE = -20;
     internal const int GWLP_WNDPROC = -4;
     internal const int GWLP_HWNDPARENT = -8;
+    internal const long WS_EX_TOPMOST = 0x00000008L;
     internal const long WS_EX_TOOLWINDOW = 0x00000080L;
     internal const long WS_EX_TRANSPARENT = 0x00000020L;
     internal const long WS_EX_APPWINDOW = 0x00040000L;
@@ -50,6 +51,8 @@ internal static class NativeMethods
     internal const uint SWP_SHOWWINDOW = 0x0040;
     internal const uint SWP_HIDEWINDOW = 0x0080;
     internal const uint SWP_NOOWNERZORDER = 0x0200;
+    internal const uint GW_HWNDPREV = 3;
+    internal const uint GA_ROOT = 2;
     internal const uint LWA_ALPHA = 0x00000002;
     internal const uint MONITOR_DEFAULTTONEAREST = 2;
     internal const uint MONITOR_DEFAULTTOPRIMARY = 1;
@@ -57,6 +60,7 @@ internal static class NativeMethods
     internal const uint EDD_GET_DEVICE_INTERFACE_NAME = 1;
     internal const uint DISPLAY_DEVICE_ACTIVE = 0x00000001;
     internal const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+    internal const int DWMWA_CLOAKED = 14;
     internal const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     internal const int DWMWA_BORDER_COLOR = 34;
     internal const int DWMWA_VISIBLE_FRAME_BORDER_THICKNESS = 37;
@@ -75,6 +79,8 @@ internal static class NativeMethods
     internal const int WM_LBUTTONUP = 0x0202;
     internal const int WM_MOUSEMOVE = 0x0200;
     internal const int VK_LBUTTON = 0x01;
+    internal const int VK_RBUTTON = 0x02;
+    internal const int SM_SWAPBUTTON = 23;
     internal const uint MK_LBUTTON = 0x0001;
     internal const uint WM_QUIT = 0x0012;
     internal const uint WM_APP_START_ITEM_EXTERNAL_DRAG = 0x8123;
@@ -88,6 +94,7 @@ internal static class NativeMethods
     internal const uint WM_NCHITTEST = 0x0084;
     internal const uint WM_NCLBUTTONDOWN = 0x00A1;
     internal const uint WM_NCLBUTTONUP = 0x00A2;
+    internal const uint WM_NCLBUTTONDBLCLK = 0x00A3;
     internal const int HTCLIENT = 1;
     internal const int HTTRANSPARENT = -1;
     internal const int HTCAPTION = 2;
@@ -115,6 +122,7 @@ internal static class NativeMethods
     internal const uint WM_DWMCOMPOSITIONCHANGED = 0x031E;
     internal const uint WM_SYSCOLORCHANGE = 0x0015;
     internal const uint WM_SETTINGCHANGE = 0x001A;
+    internal const uint SPI_SETWORKAREA = 0x002F;
     internal const uint WM_SYSCOMMAND = 0x0112;
     internal const uint SC_MAXIMIZE = 0xF030;
     internal const int MA_NOACTIVATE = 3;
@@ -537,6 +545,12 @@ internal static class NativeMethods
 
     [DllImport("user32.dll")]
     internal static extern IntPtr GetParent(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    internal static extern IntPtr GetWindow(IntPtr hWnd, uint command);
+
+    [DllImport("user32.dll")]
+    internal static extern IntPtr GetAncestor(IntPtr hWnd, uint flags);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

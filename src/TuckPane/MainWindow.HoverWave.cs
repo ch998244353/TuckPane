@@ -180,6 +180,7 @@ public sealed partial class MainWindow
     private void HoverViewport_PointerMoved(object sender, PointerRoutedEventArgs args)
     {
         if (args.Pointer.PointerDeviceType != PointerDeviceType.Mouse) return;
+        if (_itemReorderSession is { IsActive: true }) return;
         UpdateCompactRowHighlight(args.GetCurrentPoint(ItemsScrollView).Position);
         if (UseHoverPresentation && _itemReorderSession is { State: ItemDragState.Pressed }) return;
         RefreshHoverAvailability();
@@ -390,7 +391,7 @@ public sealed partial class MainWindow
                 item.BaseBounds.Width, item.BaseBounds.Height, proxy.ActualWidth, proxy.ActualHeight,
                 child.ActualWidth, child.ActualHeight))
             {
-                HideHoverProxy(item);
+                HideHoverProxy(item, _itemPointerCaptureOwner);
                 _hoverGeometryDirty = true;
                 continue;
             }
@@ -405,14 +406,14 @@ public sealed partial class MainWindow
             if (IsDock && !_dockLayoutCommit.CanPresent(_hoverGeometryVersion,
                 dimensionsReady: true, item.VisibleBounds))
             {
-                HideHoverProxy(item);
+                HideHoverProxy(item, _itemPointerCaptureOwner);
                 continue;
             }
             item.Clip.Rect = new Rect(clip.X, clip.Y, clip.Width, clip.Height);
             Canvas.SetZIndex(proxy, (int)Math.Round((item.RenderScale - 1) * 1000));
             if (!item.Presented)
             {
-                proxy.Visibility = Visibility.Visible;
+                proxy.Opacity = 1;
                 proxy.IsHitTestVisible = true;
                 item.Content.Opacity = 0;
                 item.Presented = true;
@@ -460,12 +461,12 @@ public sealed partial class MainWindow
             item.NearViewport = false;
             if (host.ActualWidth <= 0 || host.ActualHeight <= 0 || host.XamlRoot is null)
             {
-                HideHoverProxy(item);
+                HideHoverProxy(item, _itemPointerCaptureOwner);
                 continue;
             }
             Point origin;
             try { origin = host.TransformToVisual(ItemsScrollView).TransformPoint(new Point()); }
-            catch (InvalidOperationException) { HideHoverProxy(item); continue; }
+            catch (InvalidOperationException) { HideHoverProxy(item, _itemPointerCaptureOwner); continue; }
             double width = host.ActualWidth;
             double height = host.ActualHeight;
             HoverRect baseline = new((float)(origin.X + item.Content.ActualOffset.X),
@@ -506,7 +507,7 @@ public sealed partial class MainWindow
                 Canvas.SetTop(proxy, _hoverViewportOrigin.Y + baseline.Y);
                 proxy.CenterPoint = new Vector3(IsCompactList ? 0 : baseline.Width / 2, baseline.Height / 2, 0);
             }
-            else HideHoverProxy(item);
+            else HideHoverProxy(item, _itemPointerCaptureOwner);
             item.Center = new Vector2((float)(origin.X + width / 2), (float)(origin.Y + height / 2));
             item.Pitch = new Vector2((float)(width + GetItemLayoutGapDip()), (float)(height + GetItemLayoutGapDip()));
             item.Content.CenterPoint = new Vector3(IsCompactList ? 0 : (float)(item.Content.ActualWidth / 2),
@@ -553,7 +554,7 @@ public sealed partial class MainWindow
 
     private void ResetHoverVisual(Border host, HoverItemVisual item)
     {
-        HideHoverProxy(item);
+        HideHoverProxy(item, _itemPointerCaptureOwner);
         item.Motion.Reset();
         item.Content.Scale = Vector3.One;
         item.Content.Translation = Vector3.Zero;

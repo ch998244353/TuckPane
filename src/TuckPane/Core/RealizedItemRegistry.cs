@@ -7,6 +7,12 @@ internal sealed class RealizedItemRegistry<THost> where THost : class
 
     internal int Count => _hosts.Count;
 
+    internal void CopyHostsTo(List<THost> destination)
+    {
+        destination.Clear();
+        foreach (THost host in _identities.Keys) destination.Add(host);
+    }
+
     internal void Register(string identity, THost host)
     {
         if (_identities.TryGetValue(host, out string? previousIdentity))

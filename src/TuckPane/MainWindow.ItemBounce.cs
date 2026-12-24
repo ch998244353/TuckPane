@@ -82,6 +82,13 @@ public sealed partial class MainWindow
         if (HorizontalHover)
         {
             if (anyActive || anyJustStopped) RenderHoverPresentation();
+            if (anyActive)
+            {
+                foreach (var item in _hoverItems.Values)
+                {
+                    if (item.Bounce.IsActive && !item.Presented) ApplyItemBounce(item);
+                }
+            }
         }
         else
         {

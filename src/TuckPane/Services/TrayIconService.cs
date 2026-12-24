@@ -30,6 +30,7 @@ public sealed class TrayIconService : IDisposable
     private NativeMethods.NOTIFYICONDATA _data;
     private IntPtr _icon;
     private bool _disposed;
+    private bool _sessionEndFlushed;
 
     public TrayIconService(
         IntPtr window,
@@ -102,9 +103,13 @@ public sealed class TrayIconService : IDisposable
         }
         if (!_disposed && message is NativeMethods.WM_QUERYENDSESSION or NativeMethods.WM_ENDSESSION)
         {
-            bool ending = message == NativeMethods.WM_QUERYENDSESSION || wParam != UIntPtr.Zero;
-            if (ending)
+            if (message == NativeMethods.WM_ENDSESSION && wParam == UIntPtr.Zero)
             {
+                _sessionEndFlushed = false;
+            }
+            else if (!_sessionEndFlushed)
+            {
+                _sessionEndFlushed = true;
                 try { _onSessionEnding?.Invoke(); }
                 catch (Exception ex) { AppLogger.Error("Failed to flush state during Windows session end.", ex); }
             }
@@ -116,7 +121,8 @@ public sealed class TrayIconService : IDisposable
             {
                 StorageService.InvalidateExplorerPreferencesCache();
             }
-            if (message == NativeMethods.WM_DISPLAYCHANGE)
+            if (message == NativeMethods.WM_DISPLAYCHANGE ||
+                (message == NativeMethods.WM_SETTINGCHANGE && wParam == (UIntPtr)NativeMethods.SPI_SETWORKAREA))
             {
                 try { _onDisplayChanged?.Invoke(); }
                 catch (Exception ex) { AppLogger.Error("Failed to dispatch display change notification.", ex); }

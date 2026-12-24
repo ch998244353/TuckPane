@@ -9,7 +9,12 @@ internal sealed record DesktopGridSnapshot(
     int CellWidthPx,
     int CellHeightPx,
     IReadOnlyList<NativeMethods.POINT> DesktopIconCenters,
-    bool ExplorerPositionsAvailable);
+    bool ExplorerPositionsAvailable,
+    int TotalExplorerIconCount = -1)
+{
+    internal bool HasExplorerIconPositionsReady =>
+        ExplorerPositionsAvailable && (TotalExplorerIconCount != 0 || DesktopIconCenters.Count > 0);
+}
 
 internal sealed record DesktopGridPlacement(
     NativeMethods.RECT Bounds,
@@ -80,8 +85,12 @@ internal sealed class DesktopGridService
             cellWidth,
             cellHeight,
             centers.Where(point => Contains(display.Monitor, point)).ToArray(),
-            positionsAvailable);
-        lock (_cacheGate) _snapshotCache[display.Device] = (Stopwatch.GetTimestamp(), snapshot);
+            positionsAvailable,
+            centers.Count);
+        if (snapshot.HasExplorerIconPositionsReady)
+        {
+            lock (_cacheGate) _snapshotCache[display.Device] = (Stopwatch.GetTimestamp(), snapshot);
+        }
         return snapshot;
     }
 
